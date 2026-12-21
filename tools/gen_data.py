@@ -1,4 +1,4 @@
-"""Writes ../Data.lua: the consumables ConsumePrep knows, from the wowsims Forever database.
+"""Writes ../Data.lua: the consumables Consumes Up Forever knows, from the wowsims Forever database.
 
     py tools/gen_data.py [--wowsims <path to the wowsims/forever checkout>] [--refresh]
 
@@ -6,7 +6,7 @@ The list of consumables, their levels, exclusive groups, classes and weapon ench
 wowsims' assets/database/db.json (update that checkout first: git fetch, git checkout origin/master).
 Which buff each one leaves on the player - for a food the Well Fed behind its eating spell - and
 how long it lasts come from the Forever client's DB2 tables, downloaded from wago.tools once and
-kept in %TEMP%/consumeprep (--refresh downloads them again).
+kept in %TEMP%/consumesup (--refresh downloads them again).
 """
 import argparse
 import csv

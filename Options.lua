@@ -1,4 +1,4 @@
--- ConsumePrep: the options window that /cprep opens. It is laid out like
+-- Consumes Up Forever: the options window that /cuf opens. It is laid out like
 -- Leatrix Plus's: the pages down the left, tick boxes on the right, a darker
 -- strip along the bottom. One page of settings, then a page per kind of
 -- consumable, each a scrolling list to tick from.
@@ -8,7 +8,7 @@ local CP = ns.CP
 local Options = {}
 ns.Options = Options
 
-local PANEL_NAME = "ConsumePrepOptions"
+local PANEL_NAME = "ConsumesUpForeverOptions"
 local PARCHMENT = "Interface\\ACHIEVEMENTFRAME\\UI-GuildAchievement-Parchment-Horizontal-Desaturated.png"
 local WIDTH, HEIGHT = 640, 430
 local FOOT = 48               -- the strip along the bottom
@@ -188,7 +188,7 @@ local function BeginKeyCapture()
 		shade:SetColorTexture(0, 0, 0, 0.6)
 		local text = capture:CreateFontString(nil, "OVERLAY", "GameFontNormalHuge")
 		text:SetPoint("CENTER", 0, 40)
-		text:SetText("Press the key for ConsumePrep")
+		text:SetText("Press the key for Consumes Up Forever")
 		local sub = capture:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
 		sub:SetPoint("TOP", text, "BOTTOM", 0, -10)
 		sub:SetText("Modifiers and mouse buttons 3-5 work too. Esc cancels.")
@@ -232,16 +232,17 @@ local function BuildSettingsPage()
 
 	Heading(page, "Button", LEFT, TOP)
 	Tick(page, "Show the button",
-		"If checked, the ConsumePrep button is on your screen: its picture is the consumable the next press uses, "
-			.. "a green tick when everything is up, a red cross when something ticked is not in your bags."
-			.. "|n|nPoint at it for the list. The key works with the button hidden too.",
+		"If checked, the Consumes Up Forever button is on your screen: its picture is the consumable the next press uses, "
+			.. "and the addon's own picture when there is nothing left to use."
+			.. "|n|nPoint at it for the list. Hold Shift and drag it with the left button to move it. "
+			.. "The key works with the button hidden too.",
 		LEFT, TOP - ROW, function()
 			return CP.db.button.shown
 		end, function(on)
 			CP:SetShown(on)
 		end)
 	Tick(page, "Lock it in place",
-		"If checked, the bar above the button that you drag it by is hidden.",
+		"If checked, Shift + left-drag no longer moves the button.",
 		LEFT, TOP - 2 * ROW, function()
 			return CP.db.button.locked
 		end, function(on)
@@ -254,8 +255,8 @@ local function BuildSettingsPage()
 	end)
 
 	Tick(page, "Show the minimap button",
-		"If checked, ConsumePrep has a button on the minimap: a click opens this window, and pointing at it "
-			.. "lists what is up and what is not.|n|n/cprep opens this window too.",
+		"If checked, Consumes Up Forever has a button on the minimap: a click opens this window, and pointing at it "
+			.. "lists what is up and what is not.|n|n/cuf opens this window too.",
 		LEFT, TOP - 5 * ROW, function()
 			return CP:MinimapShown()
 		end, function(on)
@@ -322,7 +323,7 @@ local function RefreshSettingsPage()
 	for i, fs in ipairs(panel.Check) do
 		local line = lines[i]
 		if line and i == CHECK_LINES and #lines > CHECK_LINES then
-			fs:SetText(string.format("|cff909090... and %d more (/cprep status)|r", #lines - CHECK_LINES + 1))
+			fs:SetText(string.format("|cff909090... and %d more (/cuf status)|r", #lines - CHECK_LINES + 1))
 		elseif line then
 			fs:SetText(line.left .. ": " .. line.right)
 		else
@@ -349,11 +350,11 @@ local function RowTip(row)
 	if not ok then GameTooltip:SetText(entry.name) end
 	GameTooltip:AddLine(" ")
 	if entry.page == "weapon" then
-		GameTooltip:AddLine("Tick MH or OH: ConsumePrep puts it on that weapon when the weapon has no "
+		GameTooltip:AddLine("Tick MH or OH: Consumes Up Forever puts it on that weapon when the weapon has no "
 			.. (entry.imbue and "poison or other imbue" or "stone or oil") .. " on it.", 0.2, 1, 0.6, true)
 		GameTooltip:AddLine("A hand takes one stone or oil and one imbue.", 0.6, 0.6, 0.6, true)
 	else
-		GameTooltip:AddLine("Ticked: ConsumePrep uses it when its buff is not on you.", 0.2, 1, 0.6, true)
+		GameTooltip:AddLine("Ticked: Consumes Up Forever uses it when its buff is not on you.", 0.2, 1, 0.6, true)
 		if entry.group then
 			GameTooltip:AddLine("Only one of the " .. entry.groupName .. " group can be ticked: the game keeps one of "
 				.. "them on you.", 0.6, 0.6, 0.6, true)
@@ -568,7 +569,7 @@ local function Build()
 
 	local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
 	title:SetPoint("TOPLEFT", 16, -16)
-	title:SetText("ConsumePrep")
+	title:SetText("Consumes Up Forever")
 	local version = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
 	version:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
 	local picture = panel:CreateTexture(nil, "ARTWORK")        -- the addon's picture, under the page list
@@ -593,7 +594,7 @@ local function Build()
 
 	local hint = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
 	hint:SetPoint("BOTTOMLEFT", 16, 18)
-	hint:SetText("/cprep help lists the commands. List: " .. (ns.DataVersion or "") .. ".")
+	hint:SetText("/cuf help lists the commands. List: " .. (ns.DataVersion or "") .. ".")
 	local clear = Button(panel, "Untick everything", 140, "Unticks every consumable, on every page.")
 	clear:SetHeight(25)
 	clear:SetPoint("BOTTOMRIGHT", -16, 10)

@@ -1,7 +1,7 @@
--- ConsumePrep: one button for the consumables you keep up.
+-- Consumes Up Forever: one button for the consumables you keep up.
 --
 -- You tick the flasks, elixirs, scrolls, food and weapon stones, oils and
--- poisons you want in the options window (/cprep). Each press of the button -
+-- poisons you want in the options window (/cuf). Each press of the button -
 -- its key, or a click on it - uses the first ticked consumable whose buff is
 -- not on you and that is in your bags. With everything up a press does
 -- nothing.
@@ -19,16 +19,16 @@ local ADDON, ns = ...
 
 local CP = {}
 ns.CP = CP
-_G.ConsumePrep = CP
+_G.ConsumesUpForever = CP
 
-local KEY_BUTTON = "ConsumePrepButton"        -- what the key presses: never hidden, never seen
-local ICON_BUTTON = "ConsumePrepIcon"         -- the button on screen
+local KEY_BUTTON = "ConsumesUpForeverButton"        -- what the key presses: never hidden, never seen
+local ICON_BUTTON = "ConsumesUpForeverIcon"         -- the button on screen
 CP.BINDING = "CLICK " .. KEY_BUTTON .. ":LeftButton"
-BINDING_HEADER_CONSUMEPREP = "ConsumePrep"
+BINDING_HEADER_CONSUMESUPFOREVER = "Consumes Up Forever"
 _G["BINDING_NAME_" .. CP.BINDING] = "Use the next consumable"
 
-CP.ICON = "Interface\\AddOns\\ConsumePrep\\Icon.tga"      -- the addon's own picture
-local MINIMAP_NAME = "ConsumePrep"                         -- the minimap button's name in LibDBIcon
+CP.ICON = "Interface\\AddOns\\ConsumesUpForever\\Icon.tga"      -- the addon's own picture
+local MINIMAP_NAME = "Consumes Up Forever"                         -- the minimap button's name in LibDBIcon
 
 local MAIN_HAND, OFF_HAND = 16, 17
 local HAND_NAME = { [MAIN_HAND] = "main hand", [OFF_HAND] = "off hand" }
@@ -54,7 +54,7 @@ local HOLD = 1.5             -- seconds a consumable is not pressed again after 
 
 local db
 local playerClass
-local keyButton, iconButton, holder, grip
+local keyButton, iconButton, holder
 local macroNow = ""          -- what the buttons run right now
 local watch = {}             -- step key -> the presses that went to it and have not shown a buff yet
 local aside = {}             -- step key -> until when it is left alone
@@ -85,7 +85,7 @@ local function Call(fn, ...)
 end
 
 local function Say(text)
-	print("|cff33ff99ConsumePrep|r: " .. text)
+	print("|cff33ff99Consumes Up Forever|r: " .. text)
 end
 CP.Say = Say
 
@@ -520,7 +520,7 @@ local STATE_TEXT = {
 	unfit = "|cff909090does not go on that weapon|r",
 }
 
--- One line per ticked consumable, for the tooltip, the options window and /cprep status.
+-- One line per ticked consumable, for the tooltip, the options window and /cuf status.
 function CP:Lines()
 	local lines = {}
 	for _, step in ipairs(self.steps) do
@@ -542,7 +542,7 @@ local function Report()
 	end
 	local sum = CP:Summary()
 	if sum.total == 0 then
-		Say("nothing is ticked yet. /cprep opens the options.")
+		Say("nothing is ticked yet. /cuf opens the options.")
 	elseif sum.ready then
 		Say("everything is up.")
 	else
@@ -559,11 +559,12 @@ local function Report()
 end
 
 -- Runs after every press of either button.
-local function Pressed(_, mouseButton, down)
+local function Pressed(self, mouseButton, down)
 	if mouseButton == "RightButton" then
 		if not down and ns.Options then ns.Options:Toggle() end
 		return
 	end
+	if self == iconButton and IsShiftKeyDown() then return end       -- that is for moving it; nothing was used
 	-- A press comes here twice, going down and coming up: count the one the game acts on.
 	local ok, onDown = Call(GetCVarBool, "ActionButtonUseKeyDown")
 	onDown = ok and Plain(onDown) and true or false
@@ -588,27 +589,16 @@ end
 -- The buttons
 -- ---------------------------------------------------------------------------
 
-local READY_ICON = "Interface\\RaidFrame\\ReadyCheck-Ready"
-local MISSING_ICON = "Interface\\RaidFrame\\ReadyCheck-NotReady"
-local WAITING_ICON = "Interface\\RaidFrame\\ReadyCheck-Waiting"
-
+-- The button's picture is the consumable the next press uses. With nothing
+-- left to use it is the addon's own picture, grey in combat.
 function CP:Paint()
 	if not iconButton then return end
-	local icon, count, desaturate = WAITING_ICON, "", false
+	local icon, count, desaturate = CP.ICON, "", false
 	if InCombat() then
 		desaturate = true
 	elseif self.next then
-		icon = CP.ItemIcon(self.next.entry.id)
+		icon = CP.ItemIcon(self.next.entry.id) or CP.ICON
 		count = self.next.count > 1 and tostring(self.next.count) or ""
-	else
-		local sum = self:Summary()
-		if sum.total == 0 then
-			icon = CP.ICON
-		elseif sum.ready then
-			icon = READY_ICON
-		elseif sum.none > 0 then
-			icon = MISSING_ICON
-		end
 	end
 	iconButton.Icon:SetTexture(icon)
 	iconButton.Icon:SetDesaturated(desaturate)
@@ -618,7 +608,7 @@ end
 
 function CP:ShowTooltip()
 	GameTooltip:SetOwner(iconButton, "ANCHOR_RIGHT")
-	GameTooltip:SetText("ConsumePrep")
+	GameTooltip:SetText("Consumes Up Forever")
 	if InCombat() then
 		GameTooltip:AddLine("Does nothing in combat.", 1, 1, 1)
 	elseif #self.steps == 0 then
@@ -630,7 +620,7 @@ function CP:ShowTooltip()
 	GameTooltip:AddLine(" ")
 	GameTooltip:AddLine("Left-click: use the next one. Right-click: options.", 0.6, 0.6, 0.6)
 	if not db.button.locked then
-		GameTooltip:AddLine("Drag the bar above it to move it.", 0.6, 0.6, 0.6)
+		GameTooltip:AddLine("Shift + left-drag: move it.", 0.6, 0.6, 0.6)
 	end
 	GameTooltip:Show()
 end
@@ -661,9 +651,9 @@ local function BuildButtons()
 	keyButton:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10, 10)       -- off the screen
 	keyButton:EnableMouse(false)
 
-	-- The button on screen sits in a holder that is moved by the bar above it,
-	-- so that no click on the button itself ever means "drag".
-	holder = CreateFrame("Frame", "ConsumePrepHolder", UIParent)
+	-- The button on screen sits in a holder, which is what moves when the
+	-- button is dragged with Shift held. A Shift + left-click uses nothing.
+	holder = CreateFrame("Frame", "ConsumesUpForeverHolder", UIParent)
 	holder:SetSize(40, 40)
 	holder:SetMovable(true)
 	holder:SetClampedToScreen(true)
@@ -684,36 +674,26 @@ local function BuildButtons()
 	iconButton:SetScript("OnEnter", function() CP:ShowTooltip() end)
 	iconButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-	grip = CreateFrame("Frame", nil, holder)
-	grip:SetSize(40, 10)
-	grip:SetPoint("BOTTOM", holder, "TOP", 0, 2)
-	local bar = grip:CreateTexture(nil, "ARTWORK")
-	bar:SetAllPoints()
-	bar:SetColorTexture(0.2, 1, 0.6, 0.7)
-	grip:EnableMouse(true)
-	grip:RegisterForDrag("LeftButton")
-	grip:SetScript("OnDragStart", function()
-		if InCombat() then return end
+	iconButton:SetAttribute("shift-type1", "none")        -- a type the game has no action for
+	iconButton:RegisterForDrag("LeftButton")
+	local moving = false
+	iconButton:SetScript("OnDragStart", function()
+		if db.button.locked or InCombat() or not IsShiftKeyDown() then return end
+		moving = true
 		holder:StartMoving()
 	end)
-	grip:SetScript("OnDragStop", function()
+	iconButton:SetScript("OnDragStop", function()
+		if not moving then return end
+		moving = false
 		holder:StopMovingOrSizing()
 		SavePlace()
 	end)
-	grip:SetScript("OnEnter", function(self)
-		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-		GameTooltip:SetText("Drag to move the ConsumePrep button", 1, 1, 1)
-		GameTooltip:AddLine("Lock it in the options (/cprep) to hide this bar.", 0.6, 0.6, 0.6)
-		GameTooltip:Show()
-	end)
-	grip:SetScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
 -- Shows or hides the button on screen as the settings say. Only out of combat.
 function CP:ApplyButton()
 	if not holder or InCombat() then return false end
 	holder:SetShown(db.button.shown)
-	grip:SetShown(not db.button.locked)
 	return true
 end
 
@@ -724,7 +704,6 @@ end
 
 function CP:SetLocked(on)
 	db.button.locked = on and true or false
-	if not self:ApplyButton() then Say("the button changes when you leave combat.") end
 end
 
 function CP:ResetPlace()
@@ -752,14 +731,14 @@ local function BuildMinimapButton()
 	if not (broker and buttons) or buttons:IsRegistered(MINIMAP_NAME) then return end
 	local launcher = broker:NewDataObject(MINIMAP_NAME, {
 		type = "launcher",
-		text = "ConsumePrep",
+		text = "Consumes Up Forever",
 		icon = CP.ICON,
 		iconCoords = { 0.1, 0.9, 0.1, 0.9 },       -- inside the picture's frame, which the round border would cut
 		OnClick = function()
 			if ns.Options then ns.Options:Toggle() end
 		end,
 		OnTooltipShow = function(tooltip)
-			tooltip:AddLine("ConsumePrep")
+			tooltip:AddLine("Consumes Up Forever")
 			local lines = CP:Lines()
 			if InCombat() then
 				tooltip:AddLine("Does nothing in combat.", 1, 1, 1)
@@ -828,13 +807,24 @@ function CP:Bind(key)
 	return true
 end
 
+-- A key set while the addon was still called ConsumePrep comes along.
+local function CarryOldKey()
+	if InCombat() or GetBindingKey(CP.BINDING) then return end
+	local old = "CLICK Consume" .. "PrepButton:LeftButton"
+	local first, second = GetBindingKey(old)
+	if not first then return end
+	SetBinding(first, CP.BINDING)
+	if second then SetBinding(second, CP.BINDING) end
+	SaveBindings(GetCurrentBindingSet())
+end
+
 -- ---------------------------------------------------------------------------
 -- Settings, events, commands
 -- ---------------------------------------------------------------------------
 
 local function InitDB()
-	ConsumePrepDB = type(ConsumePrepDB) == "table" and ConsumePrepDB or {}
-	db = ConsumePrepDB
+	ConsumesUpForeverDB = type(ConsumesUpForeverDB) == "table" and ConsumesUpForeverDB or {}
+	db = ConsumesUpForeverDB
 	if type(db.picks) ~= "table" then db.picks = {} end
 	if type(db.hands) ~= "table" then db.hands = {} end
 	for _, slot in ipairs({ MAIN_HAND, OFF_HAND }) do
@@ -875,6 +865,7 @@ frame:SetScript("OnEvent", function(_, event, arg1)
 		playerClass = Plain(class)
 		BuildButtons()
 		pcall(BuildMinimapButton)
+		pcall(CarryOldKey)
 		CP:ApplyButton()
 		CP:Refresh()
 	elseif event == "PLAYER_REGEN_DISABLED" then
@@ -917,7 +908,7 @@ end
 local function Status()
 	CP:Refresh()
 	if #CP.steps == 0 then
-		Say("nothing is ticked yet. /cprep opens the options.")
+		Say("nothing is ticked yet. /cuf opens the options.")
 		return
 	end
 	local sum = CP:Summary()
@@ -927,9 +918,9 @@ local function Status()
 	end
 end
 
-SLASH_CONSUMEPREP1 = "/consumeprep"
-SLASH_CONSUMEPREP2 = "/cprep"
-SlashCmdList.CONSUMEPREP = function(text)
+SLASH_CONSUMESUPFOREVER1 = "/consumesup"
+SLASH_CONSUMESUPFOREVER2 = "/cuf"
+SlashCmdList.CONSUMESUPFOREVER = function(text)
 	local cmd, arg = (text or ""):match("^%s*(%S*)%s*(.-)%s*$")
 	cmd = cmd:lower()
 	if cmd == "" or cmd == "options" or cmd == "config" then
@@ -939,7 +930,7 @@ SlashCmdList.CONSUMEPREP = function(text)
 	elseif cmd == "bind" then
 		if arg == "" then
 			local key = CP:BoundKeyText()
-			Say(key and ("the key is |cffffff00" .. key .. "|r.") or "no key is set. /cprep bind SHIFT-E sets one.")
+			Say(key and ("the key is |cffffff00" .. key .. "|r.") or "no key is set. /cuf bind SHIFT-E sets one.")
 		else
 			CP:Bind(arg)
 		end
@@ -960,11 +951,11 @@ SlashCmdList.CONSUMEPREP = function(text)
 		CP:ResetPlace()
 	else
 		Say("commands:")
-		print("   /cprep - the options window, where you tick your consumables")
-		print("   /cprep status - what is up and what is not")
-		print("   /cprep bind <key> - the key that uses the next consumable (/cprep unbind clears it)")
-		print("   /cprep show, hide - the button on screen")
-		print("   /cprep lock, unlock, reset - its place")
-		print("   /cprep minimap - shows or hides the minimap button")
+		print("   /cuf - the options window, where you tick your consumables")
+		print("   /cuf status - what is up and what is not")
+		print("   /cuf bind <key> - the key that uses the next consumable (/cuf unbind clears it)")
+		print("   /cuf show, hide - the button on screen")
+		print("   /cuf lock, unlock, reset - its place")
+		print("   /cuf minimap - shows or hides the minimap button")
 	end
 end
