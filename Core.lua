@@ -66,6 +66,8 @@ local seenTime = {}          -- step key -> the seconds its buff had to go at th
 local landings = {}          -- the consumables that just went on: { key, label, at }
 local lastNext = nil         -- what the button showed at the last look, for the log
 local lastPress = -100
+local lastBuffs = nil        -- the buffs on you at the last look, for the log
+local seenCount = {}         -- item id -> how many were in the bags at the last look, for the log
 local lastReport = 0
 local dirty = true
 
@@ -93,7 +95,7 @@ end
 
 -- The log: what was pressed and what changed, kept with the settings so that
 -- it can be read after a /reload. /cuf log shows the end of it.
-local LOG_MAX = 600
+local LOG_MAX = 1500
 local lastLogged, repeats = nil, 1
 local function Log(text)
 	local log = db and db.log
@@ -200,7 +202,7 @@ local function ReadAuras()
 			end
 			if IsSecret(id) or IsSecret(name) or type(id) ~= "number" then error("secret") end
 			-- what is up: .left seconds to go and .full seconds it lasts, nil where the client does not say
-			local buff = {}
+			local buff = { name = type(name) == "string" and name or "?" }
 			if not IsSecret(ends) and type(ends) == "number" and ends > 0 then buff.left = ends - now end
 			if not IsSecret(full) and type(full) == "number" and full > 0 then buff.full = full end
 			snap.ids[id] = buff
@@ -575,6 +577,23 @@ function CP:Refresh()
 	-- pressed, since whatever came after it would get you up again.
 	local casting = Casting()
 	local now = GetTime()
+	-- For the log: every buff that came onto you or went off you since the last look.
+	if snap.hidden then
+		lastBuffs = nil
+	else
+		if lastBuffs then
+			for id, buff in pairs(snap.ids) do
+				if not lastBuffs[id] then Log(string.format("buff on: %s (%d)", buff.name, id)) end
+			end
+			for id, buff in pairs(lastBuffs) do
+				if not snap.ids[id] then
+					Log(string.format("buff off: %s (%d)%s", buff.name, id,
+						buff.left and string.format(", it had %d s left", math.floor(buff.left)) or ""))
+				end
+			end
+		end
+		lastBuffs = snap.ids
+	end
 	for _, step in ipairs(steps) do
 		step.state = Watch(step, StateOf(step, snap, hands))
 		step.count = ItemCount(step.entry.id)
@@ -587,6 +606,11 @@ function CP:Refresh()
 	end
 	for _, step in ipairs(steps) do
 		local before = seenState[step.key]
+		local id = step.entry.id
+		if seenCount[id] and seenCount[id] ~= step.count then
+			Log(string.format("%s: %d -> %d in the bags", step.entry.name, seenCount[id], step.count))
+		end
+		seenCount[id] = step.count
 		if before ~= step.state then
 			Log(string.format("%s: %s -> %s%s", step.label, before or "new", step.state,
 				step.time and string.format(" (%d s left)", math.floor(step.time)) or ""))
@@ -1071,6 +1095,11 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 		Log("combat ends")
 		CP:ApplyButton()
 		dirty = true
+	elseif event == "UI_ERROR_MESSAGE" then
+		-- What the game answers a press with: "Item is not ready yet", "Can't do that while moving" ...
+		if GetTime() - lastPress < 2 then Log("the game says: " .. tostring(Plain(arg2))) end
+	elseif event == "REPLACE_ENCHANT" then
+		Log(string.format("the game asks: replace %s with %s?", tostring(Plain(arg1)), tostring(Plain(arg2))))
 	elseif InCombat() then
 		return          -- nothing can be read or changed there; the once-a-second look keeps the window right
 	elseif event == "UNIT_AURA" or event == "UNIT_INVENTORY_CHANGED" then
@@ -1105,7 +1134,7 @@ for _, event in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_REGEN_DISABLED"
 	"UNIT_AURA", "UNIT_INVENTORY_CHANGED", "BAG_UPDATE_DELAYED", "PLAYER_EQUIPMENT_CHANGED",
 	"BAG_UPDATE_COOLDOWN", "PLAYER_ENTERING_WORLD", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_STOP",
 	"UNIT_SPELLCAST_SUCCEEDED", "UNIT_SPELLCAST_FAILED", "UNIT_SPELLCAST_INTERRUPTED",
-	"UNIT_SPELLCAST_CHANNEL_START", "UNIT_SPELLCAST_CHANNEL_STOP" }) do
+	"UNIT_SPELLCAST_CHANNEL_START", "UNIT_SPELLCAST_CHANNEL_STOP", "UI_ERROR_MESSAGE", "REPLACE_ENCHANT" }) do
 	pcall(frame.RegisterEvent, frame, event)
 end
 
