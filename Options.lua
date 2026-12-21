@@ -568,10 +568,13 @@ local function Build()
 	Bar(MENU, HEIGHT - FOOT + 1, "TOPLEFT", 0.7, 0.7, 0.7, 0.7)
 
 	local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-	title:SetPoint("TOPLEFT", 16, -16)
+	title:SetPoint("TOPLEFT", 16, -14)
+	title:SetWidth(MENU - 24)                 -- two lines, so it stays out of the page's heading
+	title:SetJustifyH("LEFT")
+	title:SetWordWrap(true)
 	title:SetText("Consumes Up Forever")
 	local version = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-	version:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+	version:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
 	local picture = panel:CreateTexture(nil, "ARTWORK")        -- the addon's picture, under the page list
 	picture:SetSize(64, 64)
 	picture:SetPoint("BOTTOMLEFT", (MENU - 64) / 2, FOOT + 16)
