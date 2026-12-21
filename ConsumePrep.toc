@@ -1,10 +1,16 @@
 ## Interface: 16001
 ## Title: ConsumePrep
-## Notes: One button for your consumables. Tick the flasks, elixirs, scrolls, food and weapon stones, oils and poisons you keep up (main hand and off hand apart); each press of the button or its key uses the next one whose buff is not on you. With everything up a press does nothing. WoW Forever. /cprep
+## Notes: One button for your consumables. Tick the flasks, elixirs, scrolls, food and weapon stones, oils and poisons you keep up (main hand and off hand apart); each press of the button or its key uses the next one whose buff is not on you. With everything up a press does nothing. WoW Forever. Options on the minimap button, or /cprep
 ## Author: boyaloxer
-## Version: 1.0.0
-## IconTexture: Interface\Icons\INV_Potion_62
+## Version: 1.1.0
+## IconTexture: Interface\AddOns\ConsumePrep\Icon.tga
 ## SavedVariablesPerCharacter: ConsumePrepDB
+## OptionalDeps: LibStub, CallbackHandler-1.0, LibDataBroker-1.1, LibDBIcon-1.0
+
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
 
 Data.lua
 Core.lua

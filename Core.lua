@@ -27,6 +27,9 @@ CP.BINDING = "CLICK " .. KEY_BUTTON .. ":LeftButton"
 BINDING_HEADER_CONSUMEPREP = "ConsumePrep"
 _G["BINDING_NAME_" .. CP.BINDING] = "Use the next consumable"
 
+CP.ICON = "Interface\\AddOns\\ConsumePrep\\Icon.tga"      -- the addon's own picture
+local MINIMAP_NAME = "ConsumePrep"                         -- the minimap button's name in LibDBIcon
+
 local MAIN_HAND, OFF_HAND = 16, 17
 local HAND_NAME = { [MAIN_HAND] = "main hand", [OFF_HAND] = "off hand" }
 
@@ -600,7 +603,7 @@ function CP:Paint()
 	else
 		local sum = self:Summary()
 		if sum.total == 0 then
-			icon, desaturate = "Interface\\Icons\\INV_Misc_QuestionMark", true
+			icon = CP.ICON
 		elseif sum.ready then
 			icon = READY_ICON
 		elseif sum.none > 0 then
@@ -734,6 +737,57 @@ function CP:ResetPlace()
 end
 
 -- ---------------------------------------------------------------------------
+-- The minimap button. It goes through LibDataBroker and LibDBIcon, like most
+-- addons' do, so it can be dragged round the minimap and is picked up by
+-- button collectors. A click opens the options; its tooltip is the list.
+-- ---------------------------------------------------------------------------
+
+local function MinimapLibs()
+	if not LibStub then return nil end
+	return LibStub("LibDataBroker-1.1", true), LibStub("LibDBIcon-1.0", true)
+end
+
+local function BuildMinimapButton()
+	local broker, buttons = MinimapLibs()
+	if not (broker and buttons) or buttons:IsRegistered(MINIMAP_NAME) then return end
+	local launcher = broker:NewDataObject(MINIMAP_NAME, {
+		type = "launcher",
+		text = "ConsumePrep",
+		icon = CP.ICON,
+		iconCoords = { 0.1, 0.9, 0.1, 0.9 },       -- inside the picture's frame, which the round border would cut
+		OnClick = function()
+			if ns.Options then ns.Options:Toggle() end
+		end,
+		OnTooltipShow = function(tooltip)
+			tooltip:AddLine("ConsumePrep")
+			local lines = CP:Lines()
+			if InCombat() then
+				tooltip:AddLine("Does nothing in combat.", 1, 1, 1)
+			elseif #lines == 0 then
+				tooltip:AddLine("Nothing is ticked yet.", 1, 1, 1)
+			end
+			for _, line in ipairs(lines) do
+				tooltip:AddDoubleLine(line.left, line.right, 1, 1, 1)
+			end
+			tooltip:AddLine(" ")
+			tooltip:AddLine("Click to open the options.", 0.6, 0.6, 0.6)
+		end,
+	})
+	if launcher then buttons:Register(MINIMAP_NAME, launcher, db.minimap) end
+end
+
+function CP:MinimapShown()
+	return not db.minimap.hide
+end
+
+function CP:SetMinimap(on)
+	db.minimap.hide = not on
+	local _, buttons = MinimapLibs()
+	if not (buttons and buttons:IsRegistered(MINIMAP_NAME)) then return end
+	if on then buttons:Show(MINIMAP_NAME) else buttons:Hide(MINIMAP_NAME) end
+end
+
+-- ---------------------------------------------------------------------------
 -- The key
 -- ---------------------------------------------------------------------------
 
@@ -792,6 +846,7 @@ local function InitDB()
 	if type(db.button.point) ~= "table" or #db.button.point ~= 4 then
 		db.button.point = { "CENTER", "CENTER", 0, -120 }
 	end
+	if type(db.minimap) ~= "table" then db.minimap = {} end     -- LibDBIcon keeps the button's place here
 	if db.chat == nil then db.chat = true end
 	if db.onlyBags == nil then db.onlyBags = false end
 	-- Drop ticks for consumables a newer list no longer has.
@@ -819,6 +874,7 @@ frame:SetScript("OnEvent", function(_, event, arg1)
 		local _, class = UnitClass("player")
 		playerClass = Plain(class)
 		BuildButtons()
+		pcall(BuildMinimapButton)
 		CP:ApplyButton()
 		CP:Refresh()
 	elseif event == "PLAYER_REGEN_DISABLED" then
@@ -893,6 +949,9 @@ SlashCmdList.CONSUMEPREP = function(text)
 		CP:SetShown(true)
 	elseif cmd == "hide" then
 		CP:SetShown(false)
+	elseif cmd == "minimap" then
+		CP:SetMinimap(not CP:MinimapShown())
+		Say("minimap button " .. (CP:MinimapShown() and "shown." or "hidden."))
 	elseif cmd == "lock" then
 		CP:SetLocked(true)
 	elseif cmd == "unlock" then
@@ -906,5 +965,6 @@ SlashCmdList.CONSUMEPREP = function(text)
 		print("   /cprep bind <key> - the key that uses the next consumable (/cprep unbind clears it)")
 		print("   /cprep show, hide - the button on screen")
 		print("   /cprep lock, unlock, reset - its place")
+		print("   /cprep minimap - shows or hides the minimap button")
 	end
 end

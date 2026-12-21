@@ -253,11 +253,20 @@ local function BuildSettingsPage()
 		CP:ResetPlace()
 	end)
 
-	Heading(page, "Key", LEFT, TOP - 5 * ROW)
+	Tick(page, "Show the minimap button",
+		"If checked, ConsumePrep has a button on the minimap: a click opens this window, and pointing at it "
+			.. "lists what is up and what is not.|n|n/cprep opens this window too.",
+		LEFT, TOP - 5 * ROW, function()
+			return CP:MinimapShown()
+		end, function(on)
+			CP:SetMinimap(on)
+		end)
+
+	Heading(page, "Key", LEFT, TOP - 7 * ROW)
 	panel.Key = Button(page, "", 120,
 		"Click, then press the key that uses the next consumable. Modifiers and mouse buttons 3-5 work too."
 			.. "|n|nThe key is also in the game's Key Bindings, under AddOns.")
-	panel.Key:SetPoint("TOPLEFT", LEFT + 2, TOP - 6 * ROW)
+	panel.Key:SetPoint("TOPLEFT", LEFT + 2, TOP - 8 * ROW)
 	panel.Key:SetScript("OnClick", function()
 		BeginKeyCapture()
 	end)
@@ -267,11 +276,11 @@ local function BuildSettingsPage()
 		CP:Bind(nil)
 	end)
 
-	Heading(page, "Chat", LEFT, TOP - 8 * ROW)
+	Heading(page, "Chat", LEFT, TOP - 10 * ROW)
 	Tick(page, "Say why a press did nothing",
 		"If checked, a press that uses nothing says why in the chat window: everything is up, or which ticked "
 			.. "consumables are not in your bags.",
-		LEFT, TOP - 9 * ROW, function()
+		LEFT, TOP - 11 * ROW, function()
 			return CP.db.chat
 		end, function(on)
 			CP.db.chat = on
@@ -562,6 +571,10 @@ local function Build()
 	title:SetText("ConsumePrep")
 	local version = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
 	version:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+	local picture = panel:CreateTexture(nil, "ARTWORK")        -- the addon's picture, under the page list
+	picture:SetSize(64, 64)
+	picture:SetPoint("BOTTOMLEFT", (MENU - 64) / 2, FOOT + 16)
+	picture:SetTexture(CP.ICON)
 	version:SetText(GetMetadata and GetMetadata(ADDON, "Version") or "")
 
 	local close = CreateFrame("Button", nil, panel)
