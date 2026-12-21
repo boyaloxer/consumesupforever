@@ -60,6 +60,12 @@ local watch = {}             -- step key -> the presses that went to it and have
 local aside = {}             -- step key -> until when it is left alone
 local proven = {}            -- item id -> its buff was seen on us: what we read for it is right
 local short = {}             -- step key -> renewing it did not make it last longer: not renewed early again
+local clash = {}             -- step key -> the consumable that knocked it off: the two do not stack
+local seenState = {}         -- step key -> its state at the last look
+local seenTime = {}          -- step key -> the seconds its buff had to go at the last look
+local landings = {}          -- the consumables that just went on: { key, label, at }
+local lastNext = nil         -- what the button showed at the last look, for the log
+local lastPress = -100
 local lastReport = 0
 local dirty = true
 
@@ -85,8 +91,31 @@ local function Call(fn, ...)
 	return pcall(fn, ...)
 end
 
+-- The log: what was pressed and what changed, kept with the settings so that
+-- it can be read after a /reload. /cuf log shows the end of it.
+local LOG_MAX = 600
+local lastLogged, repeats = nil, 1
+local function Log(text)
+	local log = db and db.log
+	if not log then return end
+	local stamp = string.format("%s %.1f ", date and date("%H:%M:%S") or "", GetTime())
+	if text == lastLogged and #log > 0 then          -- the same again: one line, counted
+		repeats = repeats + 1
+		log[#log] = stamp .. text .. " (x" .. repeats .. ")"
+		return
+	end
+	lastLogged, repeats = text, 1
+	log[#log + 1] = stamp .. text
+	if #log > LOG_MAX + 100 then
+		local keep = {}
+		for i = #log - LOG_MAX + 1, #log do keep[#keep + 1] = log[i] end
+		db.log = keep
+	end
+end
+
 local function Say(text)
 	print("|cff33ff99Consumes Up Forever|r: " .. text)
+	Log("said: " .. text)
 end
 CP.Say = Say
 
@@ -115,11 +144,23 @@ local function OnCooldown(id)
 	return start + duration - GetTime() > 0.1
 end
 
+local lastCast = -100         -- when a cast of yours was last seen going
+
 local function Casting()
 	local ok, name = Call(UnitCastingInfo, "player")
-	if ok and (IsSecret(name) or name) then return true end
-	ok, name = Call(UnitChannelInfo, "player")
-	return ok and (IsSecret(name) or name) and true or false
+	local going = ok and (IsSecret(name) or name) and true or false
+	if not going then
+		ok, name = Call(UnitChannelInfo, "player")
+		going = ok and (IsSecret(name) or name) and true or false
+	end
+	if going then lastCast = GetTime() end
+	return going
+end
+
+-- A cast that has only just ended: what it did (the stone on the weapon, the
+-- item gone from the bags) may not show yet.
+local function JustCast()
+	return GetTime() - lastCast < 0.7
 end
 
 -- The buffs on you: their spell ids and names. `hidden` when the client will
@@ -332,6 +373,7 @@ end
 function CP:Changed()
 	wipe(aside)
 	wipe(watch)
+	wipe(clash)
 	self:Refresh()
 end
 
@@ -406,7 +448,7 @@ end
 local function StateOf(step, snap, hands)
 	local entry = step.entry
 	local low = nil                 -- seconds to go on a buff that is up but running out
-	step.low, step.left = nil, nil
+	step.low, step.left, step.time = nil, nil, nil
 	if step.slot then
 		local hand = hands[step.slot]
 		if not hand.item then return "noweapon" end
@@ -415,12 +457,14 @@ local function StateOf(step, snap, hands)
 		if has == nil then return "unknown" end
 		if has then
 			local left = hand.left and hand.left[step.kind]
+			step.time = left
 			if not RunningOut(step, left) then return "done" end
 			low = left
 		end
 	else
 		if snap.hidden then return "unknown" end
 		local buff = AnyUp(snap, entry.auras) or (entry.wellFed and WellFed(snap)) or nil
+		step.time = buff and buff.left or nil
 		if buff and not RunningOut(step, buff.left, buff.full) then return "done" end
 		if entry.eat and snap.ids[entry.eat] then return "busy" end
 		if buff then
@@ -436,6 +480,7 @@ local function StateOf(step, snap, hands)
 		end
 	end
 	step.left = low
+	if clash[step.key] and not low then return "clash" end
 	if aside[step.key] then
 		if aside[step.key] > GetTime() then return "aside" end
 		aside[step.key] = nil
@@ -481,7 +526,7 @@ local function Watch(step, state)
 	local now = GetTime()
 	if not seen.usedAt and ItemCount(id) < seen.count then seen.usedAt = now end
 	if seen.usedAt then
-		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() then return "wait" end
+		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() or JustCast() then return "wait" end
 		if step.low then
 			-- Just used, and it still has little time to go: it does not last long enough to renew early.
 			short[step.key] = true
@@ -501,7 +546,7 @@ local function Watch(step, state)
 		watch[step.key] = nil
 		return "aside"
 	end
-	if now - seen.last < HOLD or Casting() then return "wait" end
+	if now - seen.last < HOLD or Casting() or JustCast() then return "wait" end
 	if seen.presses >= TRIES and now - seen.first > TRIES_OVER and not OnCooldown(id) then
 		aside[step.key] = now + ASIDE
 		Say(step.label .. " did not go off in " .. seen.presses .. " presses. Leaving it alone for two minutes.")
@@ -528,10 +573,48 @@ function CP:Refresh()
 	-- The next one: the first that is to be used and off cooldown. Food that is
 	-- eaten sitting down waits until nothing else is left, on cooldown or just
 	-- pressed, since whatever came after it would get you up again.
-	local nextStep, waiting, sitDown, others = nil, nil, nil, false
+	local casting = Casting()
+	local now = GetTime()
 	for _, step in ipairs(steps) do
 		step.state = Watch(step, StateOf(step, snap, hands))
 		step.count = ItemCount(step.entry.id)
+	end
+	-- What just went on, and what dropped off as it did. Two consumables that
+	-- do not stack would otherwise be used in turns for as long as the bags last:
+	-- the one that was knocked off is not used again.
+	for i = #landings, 1, -1 do
+		if now - landings[i].at > 3 then table.remove(landings, i) end
+	end
+	for _, step in ipairs(steps) do
+		local before = seenState[step.key]
+		if before ~= step.state then
+			Log(string.format("%s: %s -> %s%s", step.label, before or "new", step.state,
+				step.time and string.format(" (%d s left)", math.floor(step.time)) or ""))
+			if before and before ~= "unknown" and (step.state == "done" or step.state == "busy") then
+				landings[#landings + 1] = { key = step.key, label = step.label, at = now }
+			end
+		end
+	end
+	for _, step in ipairs(steps) do
+		local before, had = seenState[step.key], seenTime[step.key]
+		if before == "done" and (step.state == "todo" or step.state == "none") and not step.low
+			and (had == nil or had > 10) then
+			for _, landed in ipairs(landings) do
+				if landed.key ~= step.key then
+					clash[step.key] = landed.label
+					step.state = "clash"
+					watch[step.key] = nil
+					Say(string.format("%s dropped off when %s went on: the two do not stack. %s will not be used again "
+						.. "- untick one of them.", step.label, landed.label, step.label))
+					break
+				end
+			end
+		end
+		seenState[step.key], seenTime[step.key] = step.state, step.time
+	end
+
+	local nextStep, waiting, sitDown, others = nil, nil, nil, false
+	for _, step in ipairs(steps) do
 		if step.state == "todo" then
 			if step.entry.eat then
 				sitDown = sitDown or step
@@ -546,10 +629,18 @@ function CP:Refresh()
 	end
 	self.steps = steps
 	if InCombat() then
-		self.next = nil                -- the button was emptied when the fight began
+		self.next, self.shown = nil, nil       -- the button was emptied when the fight began
 	else
-		self.next = nextStep or waiting or (not others and sitDown) or nil
+		-- While you are casting or applying something the button is empty and shows
+		-- what comes after: a press then would be refused, or cut the cast short.
+		self.shown = nextStep or waiting or (not others and sitDown) or nil
+		self.next = not casting and self.shown or nil
 		SetMacro(self.next and MacroFor(self.next) or "")
+	end
+	local showing = (self.shown and self.shown.label or "nothing") .. (casting and " (casting: the button is empty)" or "")
+	if showing ~= lastNext then
+		lastNext = showing
+		Log("button: " .. showing)
 	end
 	self:Paint()
 	if ns.Options then ns.Options:Refresh() end
@@ -595,7 +686,9 @@ function CP:Lines()
 	for _, step in ipairs(self.steps) do
 		local text = STATE_TEXT[step.state] or step.state
 		local mins = step.left and math.max(1, math.ceil(step.left / 60))
-		if step.state == "todo" and step == self.next then
+		if step.state == "clash" then
+			text = "|cffff8000does not stack with " .. (clash[step.key] or "another") .. ", left alone|r"
+		elseif step.state == "todo" and step == (self.next or self.shown) then
 			text = step.low and string.format("|cffffd100next|r |cff909090(%d min left)|r", mins) or "|cffffd100next|r"
 		elseif step.state == "todo" and step.low then
 			text = string.format("|cffffd100running out|r |cff909090(%d min left)|r", mins)
@@ -634,6 +727,12 @@ local function Report()
 	end
 end
 
+-- Runs before every press of either button: notes what the press is about to use.
+local clicked
+local function AboutToPress()
+	clicked = CP.next
+end
+
 -- Runs after every press of either button.
 local function Pressed(self, mouseButton, down)
 	if mouseButton == "RightButton" then
@@ -646,12 +745,21 @@ local function Pressed(self, mouseButton, down)
 	onDown = ok and Plain(onDown) and true or false
 	if (down and true or false) ~= onDown then return end
 	local now = GetTime()
-	local step = CP.next
+	local step = clicked        -- what was on the button as the press came, before anything it set off
+	clicked = nil
+	lastPress = now
 	if not step or InCombat() then
+		if not InCombat() and (Casting() or JustCast()) then
+			Log("press: nothing, a cast is going")      -- the button is empty until it ends
+			return
+		end
+		Log("press: nothing to use")
 		Report()
 		return
 	end
 	local seen = watch[step.key]
+	Log(string.format("press: %s (item %d, %d in the bags before)%s", step.label, step.entry.id,
+		step.count or -1, seen and (", press " .. (seen.presses + 1)) or ""))
 	if seen then
 		seen.presses, seen.last = seen.presses + 1, now
 	else
@@ -672,9 +780,10 @@ function CP:Paint()
 	local icon, count, desaturate = CP.ICON, "", false
 	if InCombat() then
 		desaturate = true
-	elseif self.next then
-		icon = CP.ItemIcon(self.next.entry.id) or CP.ICON
-		count = self.next.count > 1 and tostring(self.next.count) or ""
+	elseif self.next or self.shown then
+		local step = self.next or self.shown
+		icon = CP.ItemIcon(step.entry.id) or CP.ICON
+		count = step.count > 1 and tostring(step.count) or ""
 	end
 	iconButton.Icon:SetTexture(icon)
 	iconButton.Icon:SetDesaturated(desaturate)
@@ -717,6 +826,7 @@ local function MakeButton(name, parent)
 	button:RegisterForClicks("AnyUp", "AnyDown")
 	button:SetAttribute("type1", "macro")
 	button:SetAttribute("macrotext", "")
+	button:SetScript("PreClick", AboutToPress)
 	button:SetScript("PostClick", Pressed)
 	return button
 end
@@ -916,6 +1026,7 @@ local function InitDB()
 	if db.chat == nil then db.chat = true end
 	if db.onlyBags == nil then db.onlyBags = false end
 	if type(db.early) ~= "number" or db.early < 0 or db.early > CP.EARLY_MAX then db.early = 0 end
+	if type(db.log) ~= "table" then db.log = {} end
 	-- Drop ticks for consumables a newer list no longer has.
 	for id in pairs(db.picks) do
 		if not ns.ByID[id] or ns.ByID[id].page == "weapon" then db.picks[id] = nil end
@@ -932,7 +1043,7 @@ end
 local frame = CreateFrame("Frame")
 local sinceTick = 0
 
-frame:SetScript("OnEvent", function(_, event, arg1)
+frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 	if event == "ADDON_LOADED" then
 		if arg1 ~= ADDON then return end
 		BuildIndex()
@@ -940,6 +1051,9 @@ frame:SetScript("OnEvent", function(_, event, arg1)
 	elseif event == "PLAYER_LOGIN" then
 		local _, class = UnitClass("player")
 		playerClass = Plain(class)
+		local okVersion, version = Call(C_AddOns and C_AddOns.GetAddOnMetadata, ADDON, "Version")
+		Log(string.format("--- login: version %s, %s, renew early %d min", tostring(okVersion and version or "?"),
+			tostring(playerClass), db.early))
 		BuildButtons()
 		pcall(BuildMinimapButton)
 		pcall(CarryOldKey)
@@ -949,16 +1063,27 @@ frame:SetScript("OnEvent", function(_, event, arg1)
 		-- The last moment the button can be changed: a fight starts with it empty.
 		if keyButton then
 			pcall(SetMacro, "")
-			CP.next = nil
+			CP.next, CP.shown = nil, nil
 			CP:Paint()
 		end
+		Log("combat starts")
 	elseif event == "PLAYER_REGEN_ENABLED" then
+		Log("combat ends")
 		CP:ApplyButton()
 		dirty = true
 	elseif InCombat() then
 		return          -- nothing can be read or changed there; the once-a-second look keeps the window right
 	elseif event == "UNIT_AURA" or event == "UNIT_INVENTORY_CHANGED" then
 		if arg1 == "player" then dirty = true end
+	elseif event:sub(1, 14) == "UNIT_SPELLCAST" then
+		-- A cast of yours starting or ending: the button empties and fills with it.
+		if arg1 ~= "player" then return end
+		if event == "UNIT_SPELLCAST_SUCCEEDED" and GetTime() - lastPress < 15 then
+			Log("cast done: spell " .. tostring(Plain(arg3)))
+		end
+		Casting()
+		if event ~= "UNIT_SPELLCAST_START" and event ~= "UNIT_SPELLCAST_CHANNEL_START" then lastCast = GetTime() end
+		CP:Refresh()
 	else
 		dirty = true
 	end
@@ -978,7 +1103,9 @@ end)
 
 for _, event in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
 	"UNIT_AURA", "UNIT_INVENTORY_CHANGED", "BAG_UPDATE_DELAYED", "PLAYER_EQUIPMENT_CHANGED",
-	"BAG_UPDATE_COOLDOWN", "PLAYER_ENTERING_WORLD" }) do
+	"BAG_UPDATE_COOLDOWN", "PLAYER_ENTERING_WORLD", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_STOP",
+	"UNIT_SPELLCAST_SUCCEEDED", "UNIT_SPELLCAST_FAILED", "UNIT_SPELLCAST_INTERRUPTED",
+	"UNIT_SPELLCAST_CHANNEL_START", "UNIT_SPELLCAST_CHANNEL_STOP" }) do
 	pcall(frame.RegisterEvent, frame, event)
 end
 
@@ -1020,6 +1147,15 @@ SlashCmdList.CONSUMESUPFOREVER = function(text)
 	elseif cmd == "minimap" then
 		CP:SetMinimap(not CP:MinimapShown())
 		Say("minimap button " .. (CP:MinimapShown() and "shown." or "hidden."))
+	elseif cmd == "log" then
+		if arg:lower() == "clear" then
+			wipe(db.log)
+			Say("log cleared.")
+		else
+			local log = db.log
+			Say(string.format("the last of %d log lines (the whole log is saved at /reload or logout):", #log))
+			for i = math.max(1, #log - 29), #log do print("   " .. log[i]) end
+		end
 	elseif cmd == "early" then
 		if tonumber(arg) then CP:SetEarly(tonumber(arg)) end
 		local minutes = CP:Early()
@@ -1038,6 +1174,7 @@ SlashCmdList.CONSUMESUPFOREVER = function(text)
 		print("   /cuf status - what is up and what is not")
 		print("   /cuf bind <key> - the key that uses the next consumable (/cuf unbind clears it)")
 		print("   /cuf early <minutes> - renews buffs that have less than this left (0 is off)")
+		print("   /cuf log - the last of what was pressed and what changed (/cuf log clear empties it)")
 		print("   /cuf show, hide - the button on screen")
 		print("   /cuf lock, unlock, reset - its place")
 		print("   /cuf minimap - shows or hides the minimap button")
