@@ -383,10 +383,19 @@ end
 -- What is up and what is next
 -- ---------------------------------------------------------------------------
 
+-- When a ticked buff has its turn: 1 with the rest, 2 food that is eaten
+-- sitting down, 3 Dragonbreath Chili and the like - food that is not eaten
+-- sitting down, which a meal eaten after it takes off again.
+local function Turn(entry)
+	if entry.eat then return 2 end
+	if entry.page == "food" then return 3 end
+	return 1
+end
+
 -- The ticked consumables in the order they are used: the weapons first (stone
--- or oil, then the imbue, main hand first), then the buffs page by page, and
--- last the food and drink that is taken sitting down, which casting or
--- applying anything after it would interrupt.
+-- or oil, then the imbue, main hand first), then the buffs page by page, then
+-- the food and drink that is taken sitting down, which casting or applying
+-- anything after it would interrupt, and once that is eaten the chili.
 function CP:Steps()
 	local steps = {}
 	for _, slot in ipairs({ MAIN_HAND, OFF_HAND }) do
@@ -398,10 +407,11 @@ function CP:Steps()
 			end
 		end
 	end
-	for pass = 1, 2 do
+	for pass = 1, 3 do
 		for _, entry in ipairs(ns.Data) do
-			if entry.page ~= "weapon" and db.picks[entry.id] and ((pass == 2) == (entry.eat ~= nil)) then
-				steps[#steps + 1] = { key = tostring(entry.id), entry = entry, label = entry.name }
+			if entry.page ~= "weapon" and db.picks[entry.id] and Turn(entry) == pass then
+				steps[#steps + 1] = { key = tostring(entry.id), entry = entry, label = entry.name,
+					afterFood = pass == 3 or nil }
 			end
 		end
 	end
@@ -599,12 +609,15 @@ function CP:Refresh()
 		step.count = ItemCount(step.entry.id)
 	end
 	-- What just went on, and what dropped off as it did. Two consumables that
-	-- do not stack would otherwise be used in turns for as long as the bags last:
-	-- the one that was knocked off is not used again.
+	-- knock each other off would otherwise be used in turns for as long as the
+	-- bags last: the one used first, which the later one knocked off, is not
+	-- used again. One that a consumable before it knocked off (the chili, when
+	-- a meal is eaten again) is simply used again after it.
 	for i = #landings, 1, -1 do
 		if now - landings[i].at > 3 then table.remove(landings, i) end
 	end
-	for _, step in ipairs(steps) do
+	for i, step in ipairs(steps) do
+		step.order = i
 		local before = seenState[step.key]
 		local id = step.entry.id
 		if seenCount[id] and seenCount[id] ~= step.count then
@@ -615,7 +628,7 @@ function CP:Refresh()
 			Log(string.format("%s: %s -> %s%s", step.label, before or "new", step.state,
 				step.time and string.format(" (%d s left)", math.floor(step.time)) or ""))
 			if before and before ~= "unknown" and (step.state == "done" or step.state == "busy") then
-				landings[#landings + 1] = { key = step.key, label = step.label, at = now }
+				landings[#landings + 1] = { key = step.key, label = step.label, at = now, order = i }
 			end
 		end
 	end
@@ -624,7 +637,7 @@ function CP:Refresh()
 		if before == "done" and (step.state == "todo" or step.state == "none") and not step.low
 			and (had == nil or had > 10) then
 			for _, landed in ipairs(landings) do
-				if landed.key ~= step.key then
+				if landed.key ~= step.key and landed.order > step.order then
 					clash[step.key] = landed.label
 					step.state = "clash"
 					watch[step.key] = nil
@@ -637,11 +650,15 @@ function CP:Refresh()
 		seenState[step.key], seenTime[step.key] = step.state, step.time
 	end
 
-	local nextStep, waiting, sitDown, others = nil, nil, nil, false
+	-- The chili waits for the meal: it is used once no ticked food is still to be eaten or being eaten.
+	local nextStep, waiting, sitDown, others, afterFood, meal = nil, nil, nil, false, nil, false
 	for _, step in ipairs(steps) do
+		if step.entry.eat and (step.state == "todo" or step.state == "wait" or step.state == "busy") then meal = true end
 		if step.state == "todo" then
 			if step.entry.eat then
 				sitDown = sitDown or step
+			elseif step.afterFood then
+				afterFood = afterFood or step
 			elseif not OnCooldown(step.entry.id) then
 				nextStep = nextStep or step
 			else
@@ -657,7 +674,7 @@ function CP:Refresh()
 	else
 		-- While you are casting or applying something the button is empty and shows
 		-- what comes after: a press then would be refused, or cut the cast short.
-		self.shown = nextStep or waiting or (not others and sitDown) or nil
+		self.shown = nextStep or waiting or (not others and sitDown) or (not meal and afterFood) or nil
 		self.next = not casting and self.shown or nil
 		SetMacro(self.next and MacroFor(self.next) or "")
 	end
