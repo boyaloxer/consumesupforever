@@ -1,0 +1,910 @@
+-- ConsumePrep: one button for the consumables you keep up.
+--
+-- You tick the flasks, elixirs, scrolls, food and weapon stones, oils and
+-- poisons you want in the options window (/cprep). Each press of the button -
+-- its key, or a click on it - uses the first ticked consumable whose buff is
+-- not on you and that is in your bags. With everything up a press does
+-- nothing.
+--
+-- How a press works: a key or click may only run what was set on the button
+-- beforehand, and only out of combat may that be changed. So the addon reads
+-- your buffs, your weapons and your bags whenever one of them changes, picks
+-- the next consumable, and writes "/use <that item>" onto the button. In
+-- combat the button is emptied: your buffs cannot be read there.
+--
+-- It never guesses. Where the client will not say whether a buff is up, the
+-- consumable is left alone; one that was used and still shows no buff is set
+-- aside instead of being used again.
+local ADDON, ns = ...
+
+local CP = {}
+ns.CP = CP
+_G.ConsumePrep = CP
+
+local KEY_BUTTON = "ConsumePrepButton"        -- what the key presses: never hidden, never seen
+local ICON_BUTTON = "ConsumePrepIcon"         -- the button on screen
+CP.BINDING = "CLICK " .. KEY_BUTTON .. ":LeftButton"
+BINDING_HEADER_CONSUMEPREP = "ConsumePrep"
+_G["BINDING_NAME_" .. CP.BINDING] = "Use the next consumable"
+
+local MAIN_HAND, OFF_HAND = 16, 17
+local HAND_NAME = { [MAIN_HAND] = "main hand", [OFF_HAND] = "off hand" }
+
+-- The pages of the options window, and the order consumables are used in
+-- (weapons first, see CP:Steps; food that is eaten sitting down last).
+ns.PAGES = {
+	{ key = "flask", title = "Flasks" },
+	{ key = "elixir", title = "Elixirs" },
+	{ key = "scroll", title = "Scrolls" },
+	{ key = "food", title = "Food and drink" },
+	{ key = "weapon", title = "Weapons" },
+	{ key = "potion", title = "Potions" },
+	{ key = "other", title = "Other" },
+}
+
+local TRIES = 3              -- presses on one consumable that change nothing ...
+local TRIES_OVER = 8         -- ... over this many seconds, before it is set aside
+local USED_WAIT = 5          -- seconds a used consumable has to show its buff
+local USED_WAIT_FOOD = 20    -- the same for food, which is eaten for ten seconds first
+local ASIDE = 120            -- seconds a consumable that did not take is left alone
+local HOLD = 1.5             -- seconds a consumable is not pressed again after a press, for its buff to show
+
+local db
+local playerClass
+local keyButton, iconButton, holder, grip
+local macroNow = ""          -- what the buttons run right now
+local watch = {}             -- step key -> the presses that went to it and have not shown a buff yet
+local aside = {}             -- step key -> until when it is left alone
+local proven = {}            -- item id -> its buff was seen on us: what we read for it is right
+local lastReport = 0
+local dirty = true
+
+CP.steps = {}                -- the ticked consumables in the order they are used, with their state
+CP.next = nil                -- the one a press uses
+
+-- ---------------------------------------------------------------------------
+-- Reading the client. In combat Forever hands addons "secret" values that may
+-- not be compared: anything secret counts as not known.
+-- ---------------------------------------------------------------------------
+
+local function IsSecret(v)
+	return issecretvalue ~= nil and issecretvalue(v) == true
+end
+
+local function Plain(v)
+	if IsSecret(v) then return nil end
+	return v
+end
+
+local function Call(fn, ...)
+	if type(fn) ~= "function" then return false end
+	return pcall(fn, ...)
+end
+
+local function Say(text)
+	print("|cff33ff99ConsumePrep|r: " .. text)
+end
+CP.Say = Say
+
+local function InCombat()
+	return InCombatLockdown() and true or false
+end
+
+function CP.ItemCount(id)
+	local ok, n = Call((C_Item and C_Item.GetItemCount) or GetItemCount, id, false, false)
+	n = ok and Plain(n) or nil
+	return type(n) == "number" and n or 0
+end
+local ItemCount = CP.ItemCount
+
+function CP.ItemIcon(id)
+	local ok, icon = Call((C_Item and C_Item.GetItemIconByID) or GetItemIcon, id)
+	icon = ok and Plain(icon) or nil
+	return icon or "Interface\\Icons\\INV_Misc_QuestionMark"
+end
+
+local function OnCooldown(id)
+	local fn = (C_Item and C_Item.GetItemCooldown) or (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
+	local ok, start, duration = Call(fn, id)
+	start, duration = ok and Plain(start) or nil, ok and Plain(duration) or nil
+	if type(start) ~= "number" or type(duration) ~= "number" or duration <= 0 then return false end
+	return start + duration - GetTime() > 0.1
+end
+
+local function Casting()
+	local ok, name = Call(UnitCastingInfo, "player")
+	if ok and (IsSecret(name) or name) then return true end
+	ok, name = Call(UnitChannelInfo, "player")
+	return ok and (IsSecret(name) or name) and true or false
+end
+
+-- The buffs on you: their spell ids and names. `hidden` when the client will
+-- not show them all, and then nothing is known.
+local function ReadAuras()
+	local snap = { ids = {}, names = {}, hidden = false }
+	if InCombat() then
+		snap.hidden = true
+		return snap
+	end
+	if C_Secrets and C_Secrets.ShouldAurasBeSecret then
+		local ok, secret = pcall(C_Secrets.ShouldAurasBeSecret)
+		if not ok or IsSecret(secret) or secret then
+			snap.hidden = true
+			return snap
+		end
+	end
+	local byIndex = C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
+	if not byIndex and not UnitBuff then
+		snap.hidden = true
+		return snap
+	end
+	local ok = pcall(function()
+		for i = 1, 255 do
+			local id, name
+			if byIndex then
+				local aura = byIndex("player", i, "HELPFUL")
+				if IsSecret(aura) then error("secret") end
+				if aura == nil then break end
+				id, name = aura.spellId, aura.name
+			else
+				local n, _, _, _, _, _, _, _, _, spellId = UnitBuff("player", i)
+				if IsSecret(n) then error("secret") end
+				if n == nil then break end
+				id, name = spellId, n
+			end
+			if IsSecret(id) or IsSecret(name) or type(id) ~= "number" then error("secret") end
+			snap.ids[id] = true
+			if type(name) == "string" then snap.names[name] = true end
+		end
+	end)
+	if not ok then snap.hidden = true end
+	return snap
+end
+
+-- What is in a hand: hand.item (nil for nothing), hand.weapon, its subclass and
+-- inventory type, and whether it carries a stone or oil (hand.stone) and an
+-- imbue such as a poison (hand.imbue). Those two are nil where the client does
+-- not say. Forever lets a weapon carry one of each.
+local function ReadHand(slot)
+	local hand = { slot = slot }
+	local ok, id = Call(GetInventoryItemID, "player", slot)
+	id = ok and Plain(id) or nil
+	if type(id) ~= "number" or id == 0 then return hand end
+	hand.item = id
+	local okInfo, _, _, _, _, _, classID, subclassID = Call((C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant, id)
+	if okInfo and Plain(classID) == 2 then
+		hand.weapon = true
+		hand.subclass = Plain(subclassID)
+	end
+	local okType, invType = Call(C_Item and C_Item.GetItemInventoryTypeByID, id)
+	hand.invtype = okType and Plain(invType) or nil
+
+	if InCombat() then return hand end
+	if C_Item and C_Item.GetWeaponEnchantInfo and Enum and Enum.WeaponSlot and Enum.ItemEnchantType then
+		local which = slot == MAIN_HAND and Enum.WeaponSlot.MainHand or Enum.WeaponSlot.OffHand
+		pcall(function()
+			if which == nil then return end
+			local list = C_Item.GetWeaponEnchantInfo(which)
+			if IsSecret(list) or type(list) ~= "table" then return end
+			local stone, imbue = false, false
+			for _, enchant in ipairs(list) do
+				if IsSecret(enchant) or type(enchant) ~= "table" then return end
+				local has, kind = enchant.hasEnchant, enchant.enchantType
+				if IsSecret(has) or IsSecret(kind) then return end
+				if has then
+					if kind == Enum.ItemEnchantType.Imbue then
+						imbue = true
+					elseif kind == Enum.ItemEnchantType.Temporary then
+						stone = true
+					end
+				end
+			end
+			hand.stone, hand.imbue = stone, imbue
+		end)
+	elseif GetWeaponEnchantInfo then
+		-- The older call knows one temporary enchant per weapon, of either kind.
+		local okOld, hasMain, _, _, _, hasOff = pcall(GetWeaponEnchantInfo)
+		if okOld and not IsSecret(hasMain) and not IsSecret(hasOff) then
+			local has = ((slot == MAIN_HAND and hasMain) or (slot == OFF_HAND and hasOff)) and true or false
+			hand.stone, hand.imbue = has, has
+		end
+	end
+	return hand
+end
+
+-- Does this stone, oil or poison go on what is in the hand?
+local function Fits(entry, hand)
+	if not hand.weapon then return false end
+	if entry.subclasses and type(hand.subclass) == "number" and hand.subclass < 31
+		and bit.band(entry.subclasses, bit.lshift(1, hand.subclass)) == 0 then
+		return false
+	end
+	if entry.invtypes and type(hand.invtype) == "number" and hand.invtype < 31
+		and bit.band(entry.invtypes, bit.lshift(1, hand.invtype)) == 0 then
+		return false
+	end
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- The list of consumables and what is ticked
+-- ---------------------------------------------------------------------------
+
+ns.ByID = {}
+ns.Groups = {}       -- exclusive group -> its consumables: only one of them can be ticked
+
+local function BuildIndex()
+	for _, entry in ipairs(ns.Data) do
+		ns.ByID[entry.id] = entry
+		if entry.group then
+			ns.Groups[entry.group] = ns.Groups[entry.group] or {}
+			table.insert(ns.Groups[entry.group], entry)
+		end
+	end
+end
+
+-- Listed for this character: its class can use it and it is of a level to.
+function CP:Usable(entry)
+	if entry.classes and not entry.classes[playerClass] then return false end
+	local ok, level = Call(UnitLevel, "player")
+	level = ok and Plain(level) or nil
+	return type(level) ~= "number" or level <= 0 or entry.lvl <= level
+end
+
+function CP:IsPicked(id)
+	return db.picks[id] and true or false
+end
+
+-- Ticks or unticks a consumable. Ticking one unticks the others of its
+-- exclusive group: the game keeps only one of them on you.
+function CP:SetPicked(id, on)
+	local entry = ns.ByID[id]
+	if not entry or entry.page == "weapon" then return end
+	if on then
+		for _, other in ipairs(entry.group and ns.Groups[entry.group] or {}) do
+			db.picks[other.id] = nil
+		end
+		db.picks[id] = true
+	else
+		db.picks[id] = nil
+	end
+	self:Changed()
+end
+
+local function KindOf(entry)
+	return entry.imbue and "imbue" or "stone"
+end
+
+function CP:HandPick(slot, entry)
+	return db.hands[slot][KindOf(entry)] == entry.id
+end
+
+-- A hand takes one stone or oil and one imbue: ticking one replaces the other
+-- of its kind there.
+function CP:SetHandPick(slot, id, on)
+	local entry = ns.ByID[id]
+	if not entry or entry.page ~= "weapon" or not db.hands[slot] then return end
+	local kind = KindOf(entry)
+	if on then
+		db.hands[slot][kind] = id
+	elseif db.hands[slot][kind] == id then
+		db.hands[slot][kind] = nil
+	end
+	self:Changed()
+end
+
+function CP:ClearAll()
+	wipe(db.picks)
+	wipe(db.hands[MAIN_HAND])
+	wipe(db.hands[OFF_HAND])
+	self:Changed()
+end
+
+function CP:Changed()
+	wipe(aside)
+	wipe(watch)
+	self:Refresh()
+end
+
+-- ---------------------------------------------------------------------------
+-- What is up and what is next
+-- ---------------------------------------------------------------------------
+
+-- The ticked consumables in the order they are used: the weapons first (stone
+-- or oil, then the imbue, main hand first), then the buffs page by page, and
+-- last the food and drink that is taken sitting down, which casting or
+-- applying anything after it would interrupt.
+function CP:Steps()
+	local steps = {}
+	for _, slot in ipairs({ MAIN_HAND, OFF_HAND }) do
+		for _, kind in ipairs({ "stone", "imbue" }) do
+			local entry = ns.ByID[db.hands[slot][kind] or 0]
+			if entry then
+				steps[#steps + 1] = { key = entry.id .. ":" .. slot, entry = entry, slot = slot, kind = kind,
+					label = entry.name .. " (" .. HAND_NAME[slot] .. ")" }
+			end
+		end
+	end
+	for pass = 1, 2 do
+		for _, entry in ipairs(ns.Data) do
+			if entry.page ~= "weapon" and db.picks[entry.id] and ((pass == 2) == (entry.eat ~= nil)) then
+				steps[#steps + 1] = { key = tostring(entry.id), entry = entry, label = entry.name }
+			end
+		end
+	end
+	return steps
+end
+
+local function AnyUp(snap, auras)
+	for _, id in ipairs(auras or {}) do
+		if snap.ids[id] then return true end
+	end
+	return false
+end
+
+local wellFedName
+local function WellFed(snap)
+	if snap.names["Well Fed"] then return true end
+	if wellFedName == nil then
+		local ok, name = Call(C_Spell and C_Spell.GetSpellName, 19705)       -- Well Fed, in the client's language
+		name = ok and Plain(name) or nil
+		wellFedName = type(name) == "string" and name or false
+	end
+	return wellFedName and snap.names[wellFedName] and true or false
+end
+
+-- The state of one ticked consumable:
+--   done     its buff is up (or a stronger one of its group is)
+--   busy     being eaten or drunk right now
+--   todo     to be used: not up, and in the bags
+--   wait     just pressed: its buff is given a moment to show (see Watch)
+--   none     not up, none in the bags
+--   aside    did not take; left alone for now
+--   unknown  the client will not say whether it is up
+--   noweapon / unfit   nothing in that hand / it does not go on that weapon
+local function StateOf(step, snap, hands)
+	local entry = step.entry
+	if step.slot then
+		local hand = hands[step.slot]
+		if not hand.item then return "noweapon" end
+		if not Fits(entry, hand) then return "unfit" end
+		local has = hand[step.kind]
+		if has == nil then return "unknown" end
+		if has then return "done" end
+	else
+		if snap.hidden then return "unknown" end
+		if AnyUp(snap, entry.auras) or (entry.wellFed and WellFed(snap)) then return "done" end
+		if entry.eat and snap.ids[entry.eat] then return "busy" end
+		for _, other in ipairs(entry.group and ns.Groups[entry.group] or {}) do
+			if other ~= entry and other.lvl >= entry.lvl and AnyUp(snap, other.auras) then return "done" end
+		end
+	end
+	if aside[step.key] then
+		if aside[step.key] > GetTime() then return "aside" end
+		aside[step.key] = nil
+	end
+	if ItemCount(entry.id) == 0 then return "none" end
+	return "todo"
+end
+
+local function MacroFor(step)
+	if step.slot then
+		return string.format("/use item:%d\n/use %d", step.entry.id, step.slot)
+	end
+	return string.format("/use item:%d", step.entry.id)
+end
+
+-- Keeps watch on a consumable that presses went to. After a press it is not
+-- pressed again for a moment ("wait"), so that mashing the key goes on to the
+-- next consumable instead of using the same one twice before its buff shows.
+-- One that left the bags and shows no buff is waited for, then never used
+-- again this session unless its buff has been seen before; one that simply
+-- did not go off is left alone for two minutes.
+local function Watch(step, state)
+	local id = step.entry.id
+	local seen = watch[step.key]
+	if state == "done" or state == "busy" then
+		proven[id] = true
+		aside[step.key] = nil
+		watch[step.key] = nil
+		return state
+	end
+	if not seen then return state end
+	if state ~= "todo" then
+		watch[step.key] = nil
+		return state
+	end
+	local now = GetTime()
+	if not seen.usedAt and ItemCount(id) < seen.count then seen.usedAt = now end
+	if seen.usedAt then
+		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() then return "wait" end
+		if proven[id] then
+			aside[step.key] = now + ASIDE
+			Say(step.label .. " was used but its buff is not on you. Leaving it alone for two minutes.")
+		else
+			aside[step.key] = math.huge
+			Say(step.label .. " was used, but I cannot see its buff, so I will not use it again until you reload. "
+				.. "Please tell the author: item " .. id .. ".")
+		end
+		watch[step.key] = nil
+		return "aside"
+	end
+	if now - seen.last < HOLD or Casting() then return "wait" end
+	if seen.presses >= TRIES and now - seen.first > TRIES_OVER and not OnCooldown(id) then
+		aside[step.key] = now + ASIDE
+		Say(step.label .. " did not go off in " .. seen.presses .. " presses. Leaving it alone for two minutes.")
+		watch[step.key] = nil
+		return "aside"
+	end
+	return state
+end
+
+local function SetMacro(text)
+	if text == macroNow or InCombat() then return end
+	keyButton:SetAttribute("macrotext", text)
+	iconButton:SetAttribute("macrotext", text)
+	macroNow = text
+end
+
+-- Reads everything again, picks the next consumable and puts it on the button.
+function CP:Refresh()
+	dirty = false
+	if not db or not keyButton then return end
+	local steps = self:Steps()
+	local snap = ReadAuras()
+	local hands = { [MAIN_HAND] = ReadHand(MAIN_HAND), [OFF_HAND] = ReadHand(OFF_HAND) }
+	-- The next one: the first that is to be used and off cooldown. Food that is
+	-- eaten sitting down waits until nothing else is left, on cooldown or just
+	-- pressed, since whatever came after it would get you up again.
+	local nextStep, waiting, sitDown, others = nil, nil, nil, false
+	for _, step in ipairs(steps) do
+		step.state = Watch(step, StateOf(step, snap, hands))
+		step.count = ItemCount(step.entry.id)
+		if step.state == "todo" then
+			if step.entry.eat then
+				sitDown = sitDown or step
+			elseif not OnCooldown(step.entry.id) then
+				nextStep = nextStep or step
+			else
+				waiting = waiting or step
+			end
+		elseif step.state == "wait" and not step.entry.eat then
+			others = true
+		end
+	end
+	self.steps = steps
+	if InCombat() then
+		self.next = nil                -- the button was emptied when the fight began
+	else
+		self.next = nextStep or waiting or (not others and sitDown) or nil
+		SetMacro(self.next and MacroFor(self.next) or "")
+	end
+	self:Paint()
+	if ns.Options then ns.Options:Refresh() end
+end
+
+function CP:Dirty()
+	dirty = true
+end
+
+-- Counts of the ticked consumables by state, and whether nothing is left to do.
+function CP:Summary()
+	local sum = { total = #self.steps, done = 0, todo = 0, none = 0, other = 0 }
+	for _, step in ipairs(self.steps) do
+		if step.state == "done" or step.state == "busy" then
+			sum.done = sum.done + 1
+		elseif step.state == "todo" then
+			sum.todo = sum.todo + 1
+		elseif step.state == "none" then
+			sum.none = sum.none + 1
+		else
+			sum.other = sum.other + 1
+		end
+	end
+	sum.ready = sum.total > 0 and sum.done == sum.total
+	return sum
+end
+
+local STATE_TEXT = {
+	done = "|cff40ff40up|r",
+	busy = "|cff40ff40eating|r",
+	todo = "|cffffd100to use|r",
+	wait = "|cffffd100just used|r",
+	none = "|cffff4040none in your bags|r",
+	aside = "|cffff8000did not take, left alone|r",
+	unknown = "|cff909090cannot tell right now|r",
+	noweapon = "|cff909090nothing in that hand|r",
+	unfit = "|cff909090does not go on that weapon|r",
+}
+
+-- One line per ticked consumable, for the tooltip, the options window and /cprep status.
+function CP:Lines()
+	local lines = {}
+	for _, step in ipairs(self.steps) do
+		local text = STATE_TEXT[step.state] or step.state
+		if step.state == "todo" and step == self.next then text = "|cffffd100next|r" end
+		lines[#lines + 1] = { left = step.label, right = text }
+	end
+	return lines
+end
+
+-- A press with nothing to use: say why, at most every few seconds.
+local function Report()
+	local now = GetTime()
+	if now - lastReport < 3 or not db.chat then return end
+	lastReport = now
+	if InCombat() then
+		Say("not in combat - your buffs cannot be read there.")
+		return
+	end
+	local sum = CP:Summary()
+	if sum.total == 0 then
+		Say("nothing is ticked yet. /cprep opens the options.")
+	elseif sum.ready then
+		Say("everything is up.")
+	else
+		local out = {}
+		for _, step in ipairs(CP.steps) do
+			if step.state == "none" then out[#out + 1] = step.label end
+		end
+		if #out > 0 then
+			Say("nothing left to use. Not in your bags: " .. table.concat(out, ", ") .. ".")
+		else
+			Say("nothing to use right now.")
+		end
+	end
+end
+
+-- Runs after every press of either button.
+local function Pressed(_, mouseButton, down)
+	if mouseButton == "RightButton" then
+		if not down and ns.Options then ns.Options:Toggle() end
+		return
+	end
+	-- A press comes here twice, going down and coming up: count the one the game acts on.
+	local ok, onDown = Call(GetCVarBool, "ActionButtonUseKeyDown")
+	onDown = ok and Plain(onDown) and true or false
+	if (down and true or false) ~= onDown then return end
+	local now = GetTime()
+	local step = CP.next
+	if not step or InCombat() then
+		Report()
+		return
+	end
+	local seen = watch[step.key]
+	if seen then
+		seen.presses, seen.last = seen.presses + 1, now
+	else
+		-- step.count is what was in the bags before this press
+		watch[step.key] = { count = step.count or ItemCount(step.entry.id), first = now, last = now, presses = 1 }
+	end
+	dirty = true
+end
+
+-- ---------------------------------------------------------------------------
+-- The buttons
+-- ---------------------------------------------------------------------------
+
+local READY_ICON = "Interface\\RaidFrame\\ReadyCheck-Ready"
+local MISSING_ICON = "Interface\\RaidFrame\\ReadyCheck-NotReady"
+local WAITING_ICON = "Interface\\RaidFrame\\ReadyCheck-Waiting"
+
+function CP:Paint()
+	if not iconButton then return end
+	local icon, count, desaturate = WAITING_ICON, "", false
+	if InCombat() then
+		desaturate = true
+	elseif self.next then
+		icon = CP.ItemIcon(self.next.entry.id)
+		count = self.next.count > 1 and tostring(self.next.count) or ""
+	else
+		local sum = self:Summary()
+		if sum.total == 0 then
+			icon, desaturate = "Interface\\Icons\\INV_Misc_QuestionMark", true
+		elseif sum.ready then
+			icon = READY_ICON
+		elseif sum.none > 0 then
+			icon = MISSING_ICON
+		end
+	end
+	iconButton.Icon:SetTexture(icon)
+	iconButton.Icon:SetDesaturated(desaturate)
+	iconButton.Count:SetText(count)
+	if GameTooltip:IsOwned(iconButton) then self:ShowTooltip() end
+end
+
+function CP:ShowTooltip()
+	GameTooltip:SetOwner(iconButton, "ANCHOR_RIGHT")
+	GameTooltip:SetText("ConsumePrep")
+	if InCombat() then
+		GameTooltip:AddLine("Does nothing in combat.", 1, 1, 1)
+	elseif #self.steps == 0 then
+		GameTooltip:AddLine("Nothing is ticked yet.", 1, 1, 1)
+	end
+	for _, line in ipairs(self:Lines()) do
+		GameTooltip:AddDoubleLine(line.left, line.right, 1, 1, 1)
+	end
+	GameTooltip:AddLine(" ")
+	GameTooltip:AddLine("Left-click: use the next one. Right-click: options.", 0.6, 0.6, 0.6)
+	if not db.button.locked then
+		GameTooltip:AddLine("Drag the bar above it to move it.", 0.6, 0.6, 0.6)
+	end
+	GameTooltip:Show()
+end
+
+local function SavePlace()
+	local point, _, relative, x, y = holder:GetPoint(1)
+	db.button.point = { point or "CENTER", relative or "CENTER", x or 0, y or 0 }
+end
+
+local function Place()
+	local at = db.button.point
+	holder:ClearAllPoints()
+	holder:SetPoint(at[1], UIParent, at[2], at[3], at[4])
+end
+
+local function MakeButton(name, parent)
+	local button = CreateFrame("Button", name, parent, "SecureActionButtonTemplate")
+	button:RegisterForClicks("AnyUp", "AnyDown")
+	button:SetAttribute("type1", "macro")
+	button:SetAttribute("macrotext", "")
+	button:SetScript("PostClick", Pressed)
+	return button
+end
+
+local function BuildButtons()
+	keyButton = MakeButton(KEY_BUTTON, UIParent)
+	keyButton:SetSize(1, 1)
+	keyButton:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10, 10)       -- off the screen
+	keyButton:EnableMouse(false)
+
+	-- The button on screen sits in a holder that is moved by the bar above it,
+	-- so that no click on the button itself ever means "drag".
+	holder = CreateFrame("Frame", "ConsumePrepHolder", UIParent)
+	holder:SetSize(40, 40)
+	holder:SetMovable(true)
+	holder:SetClampedToScreen(true)
+	Place()
+
+	iconButton = MakeButton(ICON_BUTTON, holder)
+	iconButton:SetAllPoints(holder)
+	iconButton.Icon = iconButton:CreateTexture(nil, "ARTWORK")
+	iconButton.Icon:SetAllPoints()
+	iconButton.Icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+	local border = iconButton:CreateTexture(nil, "BACKGROUND")
+	border:SetPoint("TOPLEFT", -1, 1)
+	border:SetPoint("BOTTOMRIGHT", 1, -1)
+	border:SetColorTexture(0, 0, 0, 0.8)
+	iconButton:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	iconButton.Count = iconButton:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+	iconButton.Count:SetPoint("BOTTOMRIGHT", -2, 2)
+	iconButton:SetScript("OnEnter", function() CP:ShowTooltip() end)
+	iconButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+	grip = CreateFrame("Frame", nil, holder)
+	grip:SetSize(40, 10)
+	grip:SetPoint("BOTTOM", holder, "TOP", 0, 2)
+	local bar = grip:CreateTexture(nil, "ARTWORK")
+	bar:SetAllPoints()
+	bar:SetColorTexture(0.2, 1, 0.6, 0.7)
+	grip:EnableMouse(true)
+	grip:RegisterForDrag("LeftButton")
+	grip:SetScript("OnDragStart", function()
+		if InCombat() then return end
+		holder:StartMoving()
+	end)
+	grip:SetScript("OnDragStop", function()
+		holder:StopMovingOrSizing()
+		SavePlace()
+	end)
+	grip:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		GameTooltip:SetText("Drag to move the ConsumePrep button", 1, 1, 1)
+		GameTooltip:AddLine("Lock it in the options (/cprep) to hide this bar.", 0.6, 0.6, 0.6)
+		GameTooltip:Show()
+	end)
+	grip:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+-- Shows or hides the button on screen as the settings say. Only out of combat.
+function CP:ApplyButton()
+	if not holder or InCombat() then return false end
+	holder:SetShown(db.button.shown)
+	grip:SetShown(not db.button.locked)
+	return true
+end
+
+function CP:SetShown(on)
+	db.button.shown = on and true or false
+	if not self:ApplyButton() then Say("the button changes when you leave combat.") end
+end
+
+function CP:SetLocked(on)
+	db.button.locked = on and true or false
+	if not self:ApplyButton() then Say("the button changes when you leave combat.") end
+end
+
+function CP:ResetPlace()
+	if InCombat() then
+		Say("can't move the button in combat.")
+		return
+	end
+	db.button.point = { "CENTER", "CENTER", 0, -120 }
+	Place()
+end
+
+-- ---------------------------------------------------------------------------
+-- The key
+-- ---------------------------------------------------------------------------
+
+function CP:BoundKeyText()
+	local key = GetBindingKey(self.BINDING)
+	if not key then return nil end
+	return GetBindingText(key, nil, true) or key
+end
+
+-- Binds a key such as "F", "CTRL-E" or "BUTTON4" to the button; nil clears it.
+function CP:Bind(key)
+	if InCombat() then
+		Say("can't change key bindings in combat.")
+		return false
+	end
+	local first, second = GetBindingKey(self.BINDING)
+	if first then SetBinding(first, nil) end
+	if second then SetBinding(second, nil) end
+	if key then
+		key = key:upper()
+		local previous = GetBindingAction(key)
+		if not SetBinding(key, self.BINDING) then
+			Say("couldn't bind " .. key .. ".")
+			return false
+		end
+		if previous and previous ~= "" and previous ~= self.BINDING then
+			Say(string.format("%s was bound to %s before.", GetBindingText(key, nil, true) or key,
+				GetBindingName and GetBindingName(previous) or previous))
+		end
+	end
+	SaveBindings(GetCurrentBindingSet())
+	if key then
+		Say("key set to |cffffff00" .. (GetBindingText(key, nil, true) or key) .. "|r.")
+	else
+		Say("key cleared.")
+	end
+	if ns.Options then ns.Options:Refresh() end
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Settings, events, commands
+-- ---------------------------------------------------------------------------
+
+local function InitDB()
+	ConsumePrepDB = type(ConsumePrepDB) == "table" and ConsumePrepDB or {}
+	db = ConsumePrepDB
+	if type(db.picks) ~= "table" then db.picks = {} end
+	if type(db.hands) ~= "table" then db.hands = {} end
+	for _, slot in ipairs({ MAIN_HAND, OFF_HAND }) do
+		if type(db.hands[slot]) ~= "table" then db.hands[slot] = {} end
+	end
+	if type(db.button) ~= "table" then db.button = {} end
+	if db.button.shown == nil then db.button.shown = true end
+	if db.button.locked == nil then db.button.locked = false end
+	if type(db.button.point) ~= "table" or #db.button.point ~= 4 then
+		db.button.point = { "CENTER", "CENTER", 0, -120 }
+	end
+	if db.chat == nil then db.chat = true end
+	if db.onlyBags == nil then db.onlyBags = false end
+	-- Drop ticks for consumables a newer list no longer has.
+	for id in pairs(db.picks) do
+		if not ns.ByID[id] or ns.ByID[id].page == "weapon" then db.picks[id] = nil end
+	end
+	for _, hand in pairs(db.hands) do
+		for kind, id in pairs(hand) do
+			local entry = ns.ByID[id]
+			if not entry or entry.page ~= "weapon" or KindOf(entry) ~= kind then hand[kind] = nil end
+		end
+	end
+	CP.db = db
+end
+
+local frame = CreateFrame("Frame")
+local sinceTick = 0
+
+frame:SetScript("OnEvent", function(_, event, arg1)
+	if event == "ADDON_LOADED" then
+		if arg1 ~= ADDON then return end
+		BuildIndex()
+		InitDB()
+	elseif event == "PLAYER_LOGIN" then
+		local _, class = UnitClass("player")
+		playerClass = Plain(class)
+		BuildButtons()
+		CP:ApplyButton()
+		CP:Refresh()
+	elseif event == "PLAYER_REGEN_DISABLED" then
+		-- The last moment the button can be changed: a fight starts with it empty.
+		if keyButton then
+			pcall(SetMacro, "")
+			CP.next = nil
+			CP:Paint()
+		end
+	elseif event == "PLAYER_REGEN_ENABLED" then
+		CP:ApplyButton()
+		dirty = true
+	elseif InCombat() then
+		return          -- nothing can be read or changed there; the once-a-second look keeps the window right
+	elseif event == "UNIT_AURA" or event == "UNIT_INVENTORY_CHANGED" then
+		if arg1 == "player" then dirty = true end
+	else
+		dirty = true
+	end
+end)
+
+-- A change is acted on in the next frame; once a second everything is read
+-- again anyway, for what has no event: a weapon's stone running out, an item
+-- coming off cooldown, a consumable that did not take.
+frame:SetScript("OnUpdate", function(_, elapsed)
+	sinceTick = sinceTick + elapsed
+	if sinceTick >= 1 then
+		sinceTick = 0
+		dirty = true
+	end
+	if dirty and keyButton then CP:Refresh() end
+end)
+
+for _, event in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
+	"UNIT_AURA", "UNIT_INVENTORY_CHANGED", "BAG_UPDATE_DELAYED", "PLAYER_EQUIPMENT_CHANGED",
+	"BAG_UPDATE_COOLDOWN", "PLAYER_ENTERING_WORLD" }) do
+	pcall(frame.RegisterEvent, frame, event)
+end
+
+local function Status()
+	CP:Refresh()
+	if #CP.steps == 0 then
+		Say("nothing is ticked yet. /cprep opens the options.")
+		return
+	end
+	local sum = CP:Summary()
+	Say(sum.ready and "everything is up." or string.format("%d of %d up.", sum.done, sum.total))
+	for _, line in ipairs(CP:Lines()) do
+		print("   " .. line.left .. ": " .. line.right)
+	end
+end
+
+SLASH_CONSUMEPREP1 = "/consumeprep"
+SLASH_CONSUMEPREP2 = "/cprep"
+SlashCmdList.CONSUMEPREP = function(text)
+	local cmd, arg = (text or ""):match("^%s*(%S*)%s*(.-)%s*$")
+	cmd = cmd:lower()
+	if cmd == "" or cmd == "options" or cmd == "config" then
+		if ns.Options then ns.Options:Toggle() end
+	elseif cmd == "status" then
+		Status()
+	elseif cmd == "bind" then
+		if arg == "" then
+			local key = CP:BoundKeyText()
+			Say(key and ("the key is |cffffff00" .. key .. "|r.") or "no key is set. /cprep bind SHIFT-E sets one.")
+		else
+			CP:Bind(arg)
+		end
+	elseif cmd == "unbind" then
+		CP:Bind(nil)
+	elseif cmd == "show" then
+		CP:SetShown(true)
+	elseif cmd == "hide" then
+		CP:SetShown(false)
+	elseif cmd == "lock" then
+		CP:SetLocked(true)
+	elseif cmd == "unlock" then
+		CP:SetLocked(false)
+	elseif cmd == "reset" then
+		CP:ResetPlace()
+	else
+		Say("commands:")
+		print("   /cprep - the options window, where you tick your consumables")
+		print("   /cprep status - what is up and what is not")
+		print("   /cprep bind <key> - the key that uses the next consumable (/cprep unbind clears it)")
+		print("   /cprep show, hide - the button on screen")
+		print("   /cprep lock, unlock, reset - its place")
+	end
+end

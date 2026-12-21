@@ -1,0 +1,3 @@
+<Bindings>
+	<Binding name="CLICK ConsumePrepButton:LeftButton" header="CONSUMEPREP" category="ADDONS"/>
+</Bindings>
