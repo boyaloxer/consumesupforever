@@ -59,6 +59,7 @@ local macroNow = ""          -- what the buttons run right now
 local watch = {}             -- step key -> the presses that went to it and have not shown a buff yet
 local aside = {}             -- step key -> until when it is left alone
 local proven = {}            -- item id -> its buff was seen on us: what we read for it is right
+local short = {}             -- step key -> renewing it did not make it last longer: not renewed early again
 local lastReport = 0
 local dirty = true
 
@@ -141,23 +142,28 @@ local function ReadAuras()
 		snap.hidden = true
 		return snap
 	end
+	local now = GetTime()
 	local ok = pcall(function()
 		for i = 1, 255 do
-			local id, name
+			local id, name, ends, full
 			if byIndex then
 				local aura = byIndex("player", i, "HELPFUL")
 				if IsSecret(aura) then error("secret") end
 				if aura == nil then break end
-				id, name = aura.spellId, aura.name
+				id, name, ends, full = aura.spellId, aura.name, aura.expirationTime, aura.duration
 			else
-				local n, _, _, _, _, _, _, _, _, spellId = UnitBuff("player", i)
+				local n, _, _, _, d, e, _, _, _, spellId = UnitBuff("player", i)
 				if IsSecret(n) then error("secret") end
 				if n == nil then break end
-				id, name = spellId, n
+				id, name, ends, full = spellId, n, e, d
 			end
 			if IsSecret(id) or IsSecret(name) or type(id) ~= "number" then error("secret") end
-			snap.ids[id] = true
-			if type(name) == "string" then snap.names[name] = true end
+			-- what is up: .left seconds to go and .full seconds it lasts, nil where the client does not say
+			local buff = {}
+			if not IsSecret(ends) and type(ends) == "number" and ends > 0 then buff.left = ends - now end
+			if not IsSecret(full) and type(full) == "number" and full > 0 then buff.full = full end
+			snap.ids[id] = buff
+			if type(name) == "string" then snap.names[name] = buff end
 		end
 	end)
 	if not ok then snap.hidden = true end
@@ -169,7 +175,7 @@ end
 -- imbue such as a poison (hand.imbue). Those two are nil where the client does
 -- not say. Forever lets a weapon carry one of each.
 local function ReadHand(slot)
-	local hand = { slot = slot }
+	local hand = { slot = slot, left = {} }       -- left.stone, left.imbue: seconds to go, where known
 	local ok, id = Call(GetInventoryItemID, "player", slot)
 	id = ok and Plain(id) or nil
 	if type(id) ~= "number" or id == 0 then return hand end
@@ -189,27 +195,31 @@ local function ReadHand(slot)
 			if which == nil then return end
 			local list = C_Item.GetWeaponEnchantInfo(which)
 			if IsSecret(list) or type(list) ~= "table" then return end
-			local stone, imbue = false, false
+			local stone, imbue, left = false, false, {}
 			for _, enchant in ipairs(list) do
 				if IsSecret(enchant) or type(enchant) ~= "table" then return end
-				local has, kind = enchant.hasEnchant, enchant.enchantType
+				local has, kind, ms = enchant.hasEnchant, enchant.enchantType, enchant.timeLeft
 				if IsSecret(has) or IsSecret(kind) then return end
+				local secs = not IsSecret(ms) and type(ms) == "number" and ms > 0 and ms / 1000 or nil
 				if has then
 					if kind == Enum.ItemEnchantType.Imbue then
-						imbue = true
+						imbue, left.imbue = true, secs
 					elseif kind == Enum.ItemEnchantType.Temporary then
-						stone = true
+						stone, left.stone = true, secs
 					end
 				end
 			end
-			hand.stone, hand.imbue = stone, imbue
+			hand.stone, hand.imbue, hand.left = stone, imbue, left
 		end)
 	elseif GetWeaponEnchantInfo then
 		-- The older call knows one temporary enchant per weapon, of either kind.
-		local okOld, hasMain, _, _, _, hasOff = pcall(GetWeaponEnchantInfo)
+		local okOld, hasMain, mainMs, _, _, hasOff, offMs = pcall(GetWeaponEnchantInfo)
 		if okOld and not IsSecret(hasMain) and not IsSecret(hasOff) then
 			local has = ((slot == MAIN_HAND and hasMain) or (slot == OFF_HAND and hasOff)) and true or false
+			local ms = slot == MAIN_HAND and mainMs or offMs
+			local secs = has and not IsSecret(ms) and type(ms) == "number" and ms > 0 and ms / 1000 or nil
 			hand.stone, hand.imbue = has, has
+			hand.left = { stone = secs, imbue = secs }
 		end
 	end
 	return hand
@@ -296,6 +306,22 @@ function CP:SetHandPick(slot, id, on)
 	self:Changed()
 end
 
+-- Renewing early: the minutes a buff must have left to count as up. 0 is off.
+CP.EARLY_MAX = 15
+
+function CP:Early()
+	return db and db.early or 0
+end
+
+function CP:SetEarly(minutes)
+	minutes = math.floor((tonumber(minutes) or 0) + 0.5)
+	minutes = math.max(0, math.min(CP.EARLY_MAX, minutes))
+	if minutes == db.early then return end
+	db.early = minutes
+	wipe(short)
+	self:Refresh()
+end
+
 function CP:ClearAll()
 	wipe(db.picks)
 	wipe(db.hands[MAIN_HAND])
@@ -338,22 +364,34 @@ function CP:Steps()
 	return steps
 end
 
+-- The buff that is up out of these, or nil.
 local function AnyUp(snap, auras)
 	for _, id in ipairs(auras or {}) do
-		if snap.ids[id] then return true end
+		if snap.ids[id] then return snap.ids[id] end
 	end
-	return false
+	return nil
 end
 
 local wellFedName
 local function WellFed(snap)
-	if snap.names["Well Fed"] then return true end
+	if snap.names["Well Fed"] then return snap.names["Well Fed"] end
 	if wellFedName == nil then
 		local ok, name = Call(C_Spell and C_Spell.GetSpellName, 19705)       -- Well Fed, in the client's language
 		name = ok and Plain(name) or nil
 		wellFedName = type(name) == "string" and name or false
 	end
-	return wellFedName and snap.names[wellFedName] and true or false
+	return wellFedName and snap.names[wellFedName] or nil
+end
+
+-- Renewing early: with the setting at some minutes, a buff with less than
+-- that to go counts as running out and is used again, so that it does not
+-- drop in the middle of a fight. Never more than half of what the buff lasts,
+-- and not where the time to go is unknown or a renewal did not make it longer.
+local function RunningOut(step, left, full)
+	local limit = (db.early or 0) * 60
+	if limit <= 0 or type(left) ~= "number" or short[step.key] then return false end
+	if type(full) == "number" and full > 0 then limit = math.min(limit, full / 2) end
+	return left < limit
 end
 
 -- The state of one ticked consumable:
@@ -367,26 +405,49 @@ end
 --   noweapon / unfit   nothing in that hand / it does not go on that weapon
 local function StateOf(step, snap, hands)
 	local entry = step.entry
+	local low = nil                 -- seconds to go on a buff that is up but running out
+	step.low, step.left = nil, nil
 	if step.slot then
 		local hand = hands[step.slot]
 		if not hand.item then return "noweapon" end
 		if not Fits(entry, hand) then return "unfit" end
 		local has = hand[step.kind]
 		if has == nil then return "unknown" end
-		if has then return "done" end
+		if has then
+			local left = hand.left and hand.left[step.kind]
+			if not RunningOut(step, left) then return "done" end
+			low = left
+		end
 	else
 		if snap.hidden then return "unknown" end
-		if AnyUp(snap, entry.auras) or (entry.wellFed and WellFed(snap)) then return "done" end
+		local buff = AnyUp(snap, entry.auras) or (entry.wellFed and WellFed(snap)) or nil
+		if buff and not RunningOut(step, buff.left, buff.full) then return "done" end
 		if entry.eat and snap.ids[entry.eat] then return "busy" end
-		for _, other in ipairs(entry.group and ns.Groups[entry.group] or {}) do
-			if other ~= entry and other.lvl >= entry.lvl and AnyUp(snap, other.auras) then return "done" end
+		if buff then
+			low = buff.left
+		else
+			for _, other in ipairs(entry.group and ns.Groups[entry.group] or {}) do
+				local up = other ~= entry and other.lvl >= entry.lvl and AnyUp(snap, other.auras)
+				if up then
+					if not RunningOut(step, up.left, up.full) then return "done" end
+					low = up.left
+				end
+			end
 		end
 	end
+	step.left = low
 	if aside[step.key] then
 		if aside[step.key] > GetTime() then return "aside" end
 		aside[step.key] = nil
 	end
-	if ItemCount(entry.id) == 0 then return "none" end
+	if ItemCount(entry.id) == 0 then
+		if low then
+			step.low = "none"       -- still up, nothing in the bags to renew it with
+			return "done"
+		end
+		return "none"
+	end
+	step.low = low and "renew" or nil
 	return "todo"
 end
 
@@ -421,6 +482,14 @@ local function Watch(step, state)
 	if not seen.usedAt and ItemCount(id) < seen.count then seen.usedAt = now end
 	if seen.usedAt then
 		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() then return "wait" end
+		if step.low then
+			-- Just used, and it still has little time to go: it does not last long enough to renew early.
+			short[step.key] = true
+			watch[step.key] = nil
+			step.low = nil
+			Say(step.label .. " lasts less than the renew-early setting, so it is renewed only once it has run out.")
+			return "done"
+		end
 		if proven[id] then
 			aside[step.key] = now + ASIDE
 			Say(step.label .. " was used but its buff is not on you. Leaving it alone for two minutes.")
@@ -525,7 +594,14 @@ function CP:Lines()
 	local lines = {}
 	for _, step in ipairs(self.steps) do
 		local text = STATE_TEXT[step.state] or step.state
-		if step.state == "todo" and step == self.next then text = "|cffffd100next|r" end
+		local mins = step.left and math.max(1, math.ceil(step.left / 60))
+		if step.state == "todo" and step == self.next then
+			text = step.low and string.format("|cffffd100next|r |cff909090(%d min left)|r", mins) or "|cffffd100next|r"
+		elseif step.state == "todo" and step.low then
+			text = string.format("|cffffd100running out|r |cff909090(%d min left)|r", mins)
+		elseif step.state == "done" and step.low == "none" then
+			text = string.format("|cff40ff40up|r |cffff4040(%d min left, none in your bags)|r", mins)
+		end
 		lines[#lines + 1] = { left = step.label, right = text }
 	end
 	return lines
@@ -839,6 +915,7 @@ local function InitDB()
 	if type(db.minimap) ~= "table" then db.minimap = {} end     -- LibDBIcon keeps the button's place here
 	if db.chat == nil then db.chat = true end
 	if db.onlyBags == nil then db.onlyBags = false end
+	if type(db.early) ~= "number" or db.early < 0 or db.early > CP.EARLY_MAX then db.early = 0 end
 	-- Drop ticks for consumables a newer list no longer has.
 	for id in pairs(db.picks) do
 		if not ns.ByID[id] or ns.ByID[id].page == "weapon" then db.picks[id] = nil end
@@ -943,6 +1020,12 @@ SlashCmdList.CONSUMESUPFOREVER = function(text)
 	elseif cmd == "minimap" then
 		CP:SetMinimap(not CP:MinimapShown())
 		Say("minimap button " .. (CP:MinimapShown() and "shown." or "hidden."))
+	elseif cmd == "early" then
+		if tonumber(arg) then CP:SetEarly(tonumber(arg)) end
+		local minutes = CP:Early()
+		Say(minutes > 0 and string.format("buffs with less than %d min left are renewed.", minutes)
+			or string.format("buffs are renewed only once they have run out. /cuf early 5 renews them with less than "
+				.. "5 min left (0 to %d).", CP.EARLY_MAX))
 	elseif cmd == "lock" then
 		CP:SetLocked(true)
 	elseif cmd == "unlock" then
@@ -954,6 +1037,7 @@ SlashCmdList.CONSUMESUPFOREVER = function(text)
 		print("   /cuf - the options window, where you tick your consumables")
 		print("   /cuf status - what is up and what is not")
 		print("   /cuf bind <key> - the key that uses the next consumable (/cuf unbind clears it)")
+		print("   /cuf early <minutes> - renews buffs that have less than this left (0 is off)")
 		print("   /cuf show, hide - the button on screen")
 		print("   /cuf lock, unlock, reset - its place")
 		print("   /cuf minimap - shows or hides the minimap button")
