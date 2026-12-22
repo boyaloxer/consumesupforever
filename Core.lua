@@ -51,8 +51,7 @@ local USED_WAIT = 5          -- seconds a used consumable has to show its buff
 local USED_WAIT_FOOD = 20    -- the same for food, which is eaten for ten seconds first
 local ASIDE = 120            -- seconds a consumable that did not take is left alone
 local HOLD = 1.5             -- seconds a consumable is not pressed again after a press, for its buff to show
-local WEAPON_GAIN = 90       -- a big jump means a new stone or oil on that hand
-local WEAPON_MIN = 20        -- a smaller jump still counts (a short poison renewed early)
+local WEAPON_GAIN = 10       -- a weapon's enchant with this many more seconds to go than before a press was put on again
 local COOL = 1               -- seconds until one the game called not ready is pressed again ...
 local COOL_LONG = 10         -- ... and from the fifth such answer in a row
 
@@ -71,6 +70,7 @@ local landings = {}          -- the consumables that just went on: { key, label,
 local lastNext = nil         -- what the button showed at the last look, for the log
 local lastPress = -100
 local lastStep               -- the key of the step the last press went to
+local castStep               -- the key of the weapon's step whose press may have begun a cast (see Renewed)
 local notReadyAt = -100      -- when the game said "Item is not ready yet" in the middle of a press
 local pressing = false       -- between a press's PreClick and its PostClick
 local lastUse = -100         -- when a consumable a press went to was last seen going off
@@ -144,6 +144,13 @@ function CP.ItemIcon(id)
 	local ok, icon = Call((C_Item and C_Item.GetItemIconByID) or GetItemIcon, id)
 	icon = ok and Plain(icon) or nil
 	return icon or "Interface\\Icons\\INV_Misc_QuestionMark"
+end
+
+-- The spell an item casts when it is used, or nil where the client does not say.
+local function ItemSpell(id)
+	local ok, _, spell = Call((C_Item and C_Item.GetItemSpell) or GetItemSpell, id)
+	spell = ok and Plain(spell) or nil
+	return type(spell) == "number" and spell or nil
 end
 
 local function OnCooldown(id)
@@ -545,18 +552,22 @@ end
 -- One that left the bags and shows no buff is waited for, then never used
 -- again this session unless its buff has been seen before; one that simply
 -- did not go off is left alone for two minutes.
--- Main hand and off hand can share one item id. A stone leaving the bags is not enough to say
--- which hand took it - only that hand's enchant timer jumping up is (see WeaponRenewed).
-local function WeaponRenewed(step, leftWas)
-	if not step.slot or not step.kind then return nil end
-	local hand = ReadHand(step.slot)
-	if hand[step.kind] == nil then return nil end
-	if not hand[step.kind] then return false end
-	local left = hand.left and hand.left[step.kind]
-	if type(left) ~= "number" then return nil end
-	if type(leftWas) ~= "number" then return left > 120 end
-	if left > leftWas + WEAPON_GAIN then return true end
-	return left > leftWas + WEAPON_MIN and left > 120
+--
+-- A stone, oil or poison can be ticked for both hands, and then one item goes
+-- on two weapons: one leaving the bags does not say which hand took it. (On
+-- 12/22 the main hand's stone was taken for the off hand's, which then went
+-- without.) What says that a press of a hand's step worked:
+--   * that hand's enchant has more time to go than before the press, or is
+--     there where none was (Renewed), or
+--   * the cast that press began has ended and one has left the bags
+--     (`castAt`, set where a cast ends) - the one sign there is where the
+--     client does not show the enchant, which must not be put on again and
+--     again.
+local function Renewed(step, seen)
+	local left = step.time          -- what that hand's enchant has to go (StateOf); nil: there is none
+	if type(left) ~= "number" then return false end
+	if type(seen.leftWas) ~= "number" then return true end      -- there was none before the press
+	return left > seen.leftWas + WEAPON_GAIN
 end
 
 local function Watch(step, state)
@@ -576,10 +587,13 @@ local function Watch(step, state)
 	end
 	local now = GetTime()
 	if not seen.usedAt then
+		local used
 		if step.slot then
-			local renewed = WeaponRenewed(step, seen.leftWas)
-			if renewed then seen.usedAt, lastUse = now, now end
-		elseif ItemCount(id) < seen.count then seen.usedAt, lastUse = now, now end
+			used = Renewed(step, seen) or (seen.castAt ~= nil and ItemCount(id) < seen.count)
+		else
+			used = ItemCount(id) < seen.count
+		end
+		if used then seen.usedAt, lastUse = now, now end
 	end
 	if seen.usedAt then
 		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() or JustCast() then return "wait" end
@@ -830,6 +844,7 @@ local function NotReady()
 	local seen = lastStep and watch[lastStep]
 	local now = GetTime()
 	notReadyAt = -100
+	if castStep and castStep == lastStep then castStep = nil end      -- that press began no cast
 	if not seen or seen.usedAt or now - seen.last > 0.5 then return end
 	seen.presses = math.max(0, seen.presses - 1)
 	if (seen.notReadyAt or -100) < lastUse then seen.notReady = 0 end      -- a shared cooldown began again
@@ -872,6 +887,7 @@ local function Pressed(self, mouseButton, down)
 		return
 	end
 	lastStep = step.key
+	castStep = step.slot and step.key or nil
 	local seen = watch[step.key]
 	Log(string.format("press: %s (item %d, %d in the bags before)%s", step.label, step.entry.id,
 		step.count or -1, seen and (", press " .. (seen.presses + 1)) or ""))
@@ -1208,8 +1224,19 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 	elseif event:sub(1, 14) == "UNIT_SPELLCAST" then
 		-- A cast of yours starting or ending: the button empties and fills with it.
 		if arg1 ~= "player" then return end
-		if event == "UNIT_SPELLCAST_SUCCEEDED" and GetTime() - lastPress < 15 then
-			Log("cast done: spell " .. tostring(Plain(arg3)))
+		if event == "UNIT_SPELLCAST_SUCCEEDED" then
+			if GetTime() - lastPress < 15 then Log("cast done: spell " .. tostring(Plain(arg3))) end
+			-- The cast that the press of a weapon's step began (see Renewed): the item's own spell,
+			-- where the client says which that is.
+			local seen = castStep and watch[castStep]
+			if seen and not seen.castAt then
+				local spell, cast = ItemSpell(seen.id), Plain(arg3)
+				if spell == nil or cast == nil or spell == cast then
+					seen.castAt = GetTime()
+					Log("that cast was the press on " .. tostring(castStep))
+					castStep = nil
+				end
+			end
 		end
 		Casting()
 		if event ~= "UNIT_SPELLCAST_START" and event ~= "UNIT_SPELLCAST_CHANNEL_START" then lastCast = GetTime() end
