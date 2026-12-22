@@ -913,6 +913,53 @@ end
 -- The buttons
 -- ---------------------------------------------------------------------------
 
+-- The button on screen is drawn like the game's own action buttons: their
+-- frame, their rounded corners, their pressed and mouse-over looks. The
+-- measures are the game's for its 45 wide button, brought down to ours.
+local SIZE = 40                             -- the button on screen, across
+local ART = {
+	frame = "UI-HUD-ActionBar-IconFrame",
+	down = "UI-HUD-ActionBar-IconFrame-Down",
+	over = "UI-HUD-ActionBar-IconFrame-Mouseover",
+	mask = "UI-HUD-ActionBar-IconFrame-Mask",
+}
+local cropItem, cropOwn = 0.07, 0.07        -- how much of a picture's edge is left out: an item's, the addon's own
+
+-- Dresses the button. False when this client has not got that art, and then
+-- nothing was changed.
+local function Dress(button, backing)
+	local info = C_Texture and C_Texture.GetAtlasInfo
+	if not info or not button.CreateMaskTexture or not button.Icon.AddMaskTexture then return false end
+	for _, atlas in pairs(ART) do
+		if not info(atlas) then return false end
+	end
+	local k = SIZE / 45
+	local mask = button:CreateMaskTexture()             -- the rounded corners
+	mask:SetAtlas(ART.mask)
+	mask:SetPoint("TOPLEFT", -8 * k, 8 * k)
+	mask:SetPoint("BOTTOMRIGHT", 8 * k, -8 * k)
+	button.Icon:AddMaskTexture(mask)
+	backing:ClearAllPoints()
+	backing:SetAllPoints()
+	backing:SetColorTexture(0.04, 0.04, 0.04, 1)        -- behind the addon's own picture, which has no background
+	backing:AddMaskTexture(mask)
+	local function Art(atlas, set)
+		local texture = button:CreateTexture()
+		texture:SetAtlas(atlas)
+		set(button, texture)
+		texture:ClearAllPoints()
+		texture:SetPoint("TOPLEFT")
+		texture:SetSize(46 * k, 45 * k)
+	end
+	Art(ART.frame, button.SetNormalTexture)
+	Art(ART.down, button.SetPushedTexture)
+	Art(ART.over, button.SetHighlightTexture)
+	button.Count:ClearAllPoints()
+	button.Count:SetPoint("BOTTOMRIGHT", -4, 4)
+	cropItem, cropOwn = 0, 0.03                         -- an item's picture whole, as on the action bars
+	return true
+end
+
 -- The button's picture is the consumable the next press uses. With nothing
 -- left to use it is the addon's own picture, grey in combat.
 function CP:Paint()
@@ -926,6 +973,8 @@ function CP:Paint()
 		count = step.count > 1 and tostring(step.count) or ""
 	end
 	iconButton.Icon:SetTexture(icon)
+	local crop = icon == CP.ICON and cropOwn or cropItem
+	iconButton.Icon:SetTexCoord(crop, 1 - crop, crop, 1 - crop)
 	iconButton.Icon:SetDesaturated(desaturate)
 	iconButton.Count:SetText(count)
 	if GameTooltip:IsOwned(iconButton) then self:ShowTooltip() end
@@ -980,23 +1029,29 @@ local function BuildButtons()
 	-- The button on screen sits in a holder, which is what moves when the
 	-- button is dragged with Shift held. A Shift + left-click uses nothing.
 	holder = CreateFrame("Frame", "ConsumesUpForeverHolder", UIParent)
-	holder:SetSize(40, 40)
+	holder:SetSize(SIZE, SIZE)
 	holder:SetMovable(true)
 	holder:SetClampedToScreen(true)
 	Place()
 
 	iconButton = MakeButton(ICON_BUTTON, holder)
 	iconButton:SetAllPoints(holder)
-	iconButton.Icon = iconButton:CreateTexture(nil, "ARTWORK")
+	iconButton.Icon = iconButton:CreateTexture(nil, "BACKGROUND", nil, 1)      -- under the frame, over the backing
 	iconButton.Icon:SetAllPoints()
-	iconButton.Icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
-	local border = iconButton:CreateTexture(nil, "BACKGROUND")
-	border:SetPoint("TOPLEFT", -1, 1)
-	border:SetPoint("BOTTOMRIGHT", 1, -1)
-	border:SetColorTexture(0, 0, 0, 0.8)
-	iconButton:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	local border = iconButton:CreateTexture(nil, "BACKGROUND", nil, 0)
 	iconButton.Count = iconButton:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
-	iconButton.Count:SetPoint("BOTTOMRIGHT", -2, 2)
+	local ok, dressed = pcall(Dress, iconButton, border)
+	if not (ok and dressed) then
+		-- No action button art to be had: a plain dark square, one wider all round.
+		cropItem, cropOwn = 0.07, 0.07
+		border:ClearAllPoints()
+		border:SetPoint("TOPLEFT", -1, 1)
+		border:SetPoint("BOTTOMRIGHT", 1, -1)
+		border:SetColorTexture(0, 0, 0, 0.8)
+		iconButton:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+		iconButton.Count:ClearAllPoints()
+		iconButton.Count:SetPoint("BOTTOMRIGHT", -2, 2)
+	end
 	iconButton:SetScript("OnEnter", function() CP:ShowTooltip() end)
 	iconButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
