@@ -51,6 +51,8 @@ local USED_WAIT = 5          -- seconds a used consumable has to show its buff
 local USED_WAIT_FOOD = 20    -- the same for food, which is eaten for ten seconds first
 local ASIDE = 120            -- seconds a consumable that did not take is left alone
 local HOLD = 1.5             -- seconds a consumable is not pressed again after a press, for its buff to show
+local WEAPON_GAIN = 90       -- a big jump means a new stone or oil on that hand
+local WEAPON_MIN = 20        -- a smaller jump still counts (a short poison renewed early)
 local COOL = 1               -- seconds until one the game called not ready is pressed again ...
 local COOL_LONG = 10         -- ... and from the fifth such answer in a row
 
@@ -543,6 +545,20 @@ end
 -- One that left the bags and shows no buff is waited for, then never used
 -- again this session unless its buff has been seen before; one that simply
 -- did not go off is left alone for two minutes.
+-- Main hand and off hand can share one item id. A stone leaving the bags is not enough to say
+-- which hand took it - only that hand's enchant timer jumping up is (see WeaponRenewed).
+local function WeaponRenewed(step, leftWas)
+	if not step.slot or not step.kind then return nil end
+	local hand = ReadHand(step.slot)
+	if hand[step.kind] == nil then return nil end
+	if not hand[step.kind] then return false end
+	local left = hand.left and hand.left[step.kind]
+	if type(left) ~= "number" then return nil end
+	if type(leftWas) ~= "number" then return left > 120 end
+	if left > leftWas + WEAPON_GAIN then return true end
+	return left > leftWas + WEAPON_MIN and left > 120
+end
+
 local function Watch(step, state)
 	local id = step.entry.id
 	local seen = watch[step.key]
@@ -559,7 +575,12 @@ local function Watch(step, state)
 		return state
 	end
 	local now = GetTime()
-	if not seen.usedAt and ItemCount(id) < seen.count then seen.usedAt, lastUse = now, now end
+	if not seen.usedAt then
+		if step.slot then
+			local renewed = WeaponRenewed(step, seen.leftWas)
+			if renewed then seen.usedAt, lastUse = now, now end
+		elseif ItemCount(id) < seen.count then seen.usedAt, lastUse = now, now end
+	end
 	if seen.usedAt then
 		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() or JustCast() then return "wait" end
 		if step.low then
@@ -855,11 +876,12 @@ local function Pressed(self, mouseButton, down)
 	Log(string.format("press: %s (item %d, %d in the bags before)%s", step.label, step.entry.id,
 		step.count or -1, seen and (", press " .. (seen.presses + 1)) or ""))
 	if seen then
+		if seen.leftWas == nil then seen.leftWas = step.time end
 		seen.presses, seen.last, seen.cool, seen.id = seen.presses + 1, now, nil, step.entry.id
 	else
 		-- step.count is what was in the bags before this press
 		watch[step.key] = { count = step.count or ItemCount(step.entry.id), first = now, last = now, presses = 1,
-			id = step.entry.id }
+			id = step.entry.id, leftWas = step.time }
 	end
 	if now - notReadyAt < 0.3 then NotReady() end
 	dirty = true
