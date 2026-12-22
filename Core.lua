@@ -470,12 +470,17 @@ end
 
 -- Renewing early: with the setting at some minutes, a buff with less than
 -- that to go counts as running out and is used again, so that it does not
--- drop in the middle of a fight. Never more than half of what the buff lasts,
--- and not where the time to go is unknown or a renewal did not make it longer.
+-- drop in the middle of a fight. The setting is taken at its word: at 8 min
+-- a buff with 6 min left is renewed. (Until 1.4.6 never with more than half
+-- of the buff's time left, which made that 5 min for the chili's 10.) The one
+-- limit left is that a buff is not renewed in its first two minutes, or one
+-- that lasts about as long as the setting would be used over and over. Not
+-- where the time to go is unknown or a renewal did not make it longer.
+local EARLY_KEEP = 120
 local function RunningOut(step, left, full)
 	local limit = (db.early or 0) * 60
 	if limit <= 0 or type(left) ~= "number" or short[step.key] then return false end
-	if type(full) == "number" and full > 0 then limit = math.min(limit, full / 2) end
+	if type(full) == "number" and full > 0 then limit = math.min(limit, full - EARLY_KEEP) end
 	return left < limit
 end
 

@@ -319,7 +319,7 @@ local function BuildSettingsPage()
 	Tip(early, "How much time a buff must have left to count as up. A ticked consumable with less than this left "
 		.. "is used again, so that it does not run out in the middle of a fight."
 		.. "|n|nOff: a consumable is used only once its buff has run out."
-		.. "|n|nA buff is never renewed with more than half of its time left.")
+		.. "|n|nA buff is never renewed in its first two minutes.")
 	panel.Early = early
 
 	Heading(page, "Ticked now", RIGHT, TOP)
