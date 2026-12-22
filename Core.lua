@@ -1058,7 +1058,7 @@ local function BuildMinimapButton()
 		type = "launcher",
 		text = "Consumes Up Forever",
 		icon = CP.ICON,
-		iconCoords = { 0.1, 0.9, 0.1, 0.9 },       -- inside the picture's frame, which the round border would cut
+		iconCoords = { 0.1, 0.9, 0.1, 0.9 },       -- the middle of the picture: the glove fills it, and the round border cuts none of it off
 		OnClick = function()
 			if ns.Options then ns.Options:Toggle() end
 		end,
