@@ -51,6 +51,8 @@ local USED_WAIT = 5          -- seconds a used consumable has to show its buff
 local USED_WAIT_FOOD = 20    -- the same for food, which is eaten for ten seconds first
 local ASIDE = 120            -- seconds a consumable that did not take is left alone
 local HOLD = 1.5             -- seconds a consumable is not pressed again after a press, for its buff to show
+local COOL = 1               -- seconds until one the game called not ready is pressed again ...
+local COOL_LONG = 10         -- ... and from the fifth such answer in a row
 
 local db
 local playerClass
@@ -66,6 +68,10 @@ local seenTime = {}          -- step key -> the seconds its buff had to go at th
 local landings = {}          -- the consumables that just went on: { key, label, at }
 local lastNext = nil         -- what the button showed at the last look, for the log
 local lastPress = -100
+local lastStep               -- the key of the step the last press went to
+local notReadyAt = -100      -- when the game said "Item is not ready yet" in the middle of a press
+local pressing = false       -- between a press's PreClick and its PostClick
+local lastUse = -100         -- when a consumable a press went to was last seen going off
 local lastBuffs = nil        -- the buffs on you at the last look, for the log
 local seenCount = {}         -- item id -> how many were in the bags at the last look, for the log
 local lastReport = 0
@@ -144,6 +150,22 @@ local function OnCooldown(id)
 	start, duration = ok and Plain(start) or nil, ok and Plain(duration) or nil
 	if type(start) ~= "number" or type(duration) ~= "number" or duration <= 0 then return false end
 	return start + duration - GetTime() > 0.1
+end
+
+-- What each way of asking the client for an item's cooldown answers, for the log.
+local function CooldownRead(id)
+	local out = {}
+	for _, way in ipairs({ { "C_Item", C_Item and C_Item.GetItemCooldown },
+			{ "C_Container", C_Container and C_Container.GetItemCooldown }, { "GetItemCooldown", GetItemCooldown } }) do
+		if way[2] then
+			local ok, start, duration, enable = Call(way[2], id)
+			out[#out + 1] = string.format("%s %s/%s/%s/%s", way[1], tostring(ok), tostring(Plain(start)),
+				tostring(Plain(duration)), tostring(Plain(enable)))
+		else
+			out[#out + 1] = way[1] .. " none"
+		end
+	end
+	return table.concat(out, ", ")
 end
 
 local lastCast = -100         -- when a cast of yours was last seen going
@@ -525,6 +547,7 @@ local function Watch(step, state)
 	local id = step.entry.id
 	local seen = watch[step.key]
 	if state == "done" or state == "busy" then
+		if seen then lastUse = GetTime() end
 		proven[id] = true
 		aside[step.key] = nil
 		watch[step.key] = nil
@@ -536,7 +559,7 @@ local function Watch(step, state)
 		return state
 	end
 	local now = GetTime()
-	if not seen.usedAt and ItemCount(id) < seen.count then seen.usedAt = now end
+	if not seen.usedAt and ItemCount(id) < seen.count then seen.usedAt, lastUse = now, now end
 	if seen.usedAt then
 		if now - seen.usedAt <= (step.entry.eat and USED_WAIT_FOOD or USED_WAIT) or Casting() or JustCast() then return "wait" end
 		if step.low then
@@ -558,7 +581,8 @@ local function Watch(step, state)
 		watch[step.key] = nil
 		return "aside"
 	end
-	if now - seen.last < HOLD or Casting() or JustCast() then return "wait" end
+	-- (one the game called not ready - see NotReady - is pressed again sooner: it has no buff to wait for)
+	if now < (seen.cool or seen.last + HOLD) or Casting() or JustCast() then return "wait" end
 	if seen.presses >= TRIES and now - seen.first > TRIES_OVER and not OnCooldown(id) then
 		aside[step.key] = now + ASIDE
 		Say(step.label .. " did not go off in " .. seen.presses .. " presses. Leaving it alone for two minutes.")
@@ -771,11 +795,35 @@ end
 -- Runs before every press of either button: notes what the press is about to use.
 local clicked
 local function AboutToPress()
+	pressing = true
 	clicked = CP.next
+end
+
+-- The game answered the last press with "Item is not ready yet": the item is on a
+-- cooldown the client did not tell of (elixirs and flasks share three seconds
+-- from one to the next). That press is not one that failed - three of those
+-- set a consumable aside for two minutes, as they did Elixir of Minor Force on
+-- 12/21 - and the item is pressed again a second later (from the fifth such
+-- answer since anything last went off: ten seconds later).
+local function NotReady()
+	local seen = lastStep and watch[lastStep]
+	local now = GetTime()
+	notReadyAt = -100
+	if not seen or seen.usedAt or now - seen.last > 0.5 then return end
+	seen.presses = math.max(0, seen.presses - 1)
+	if (seen.notReadyAt or -100) < lastUse then seen.notReady = 0 end      -- a shared cooldown began again
+	seen.notReady, seen.notReadyAt = (seen.notReady or 0) + 1, now
+	local again = seen.notReady > 4 and COOL_LONG or COOL
+	seen.cool = now + again
+	Log(string.format("not ready (%d in a row): pressed again in %d s. The client's cooldown for item %s: %s",
+		seen.notReady, again, tostring(seen.id), seen.id and CooldownRead(seen.id) or "?"))
+	dirty = true
+	if C_Timer and C_Timer.After then C_Timer.After(again + 0.05, function() dirty = true end) end
 end
 
 -- Runs after every press of either button.
 local function Pressed(self, mouseButton, down)
+	pressing = false
 	if mouseButton == "RightButton" then
 		if not down and ns.Options then ns.Options:Toggle() end
 		return
@@ -784,11 +832,15 @@ local function Pressed(self, mouseButton, down)
 	-- A press comes here twice, going down and coming up: count the one the game acts on.
 	local ok, onDown = Call(GetCVarBool, "ActionButtonUseKeyDown")
 	onDown = ok and Plain(onDown) and true or false
-	if (down and true or false) ~= onDown then return end
+	if (down and true or false) ~= onDown then
+		if GetTime() - notReadyAt < 0.3 then NotReady() end     -- the answer to the half that counted
+		return
+	end
 	local now = GetTime()
 	local step = clicked        -- what was on the button as the press came, before anything it set off
 	clicked = nil
 	lastPress = now
+	lastStep = nil
 	if not step or InCombat() then
 		if not InCombat() and (Casting() or JustCast()) then
 			Log("press: nothing, a cast is going")      -- the button is empty until it ends
@@ -798,15 +850,18 @@ local function Pressed(self, mouseButton, down)
 		Report()
 		return
 	end
+	lastStep = step.key
 	local seen = watch[step.key]
 	Log(string.format("press: %s (item %d, %d in the bags before)%s", step.label, step.entry.id,
 		step.count or -1, seen and (", press " .. (seen.presses + 1)) or ""))
 	if seen then
-		seen.presses, seen.last = seen.presses + 1, now
+		seen.presses, seen.last, seen.cool, seen.id = seen.presses + 1, now, nil, step.entry.id
 	else
 		-- step.count is what was in the bags before this press
-		watch[step.key] = { count = step.count or ItemCount(step.entry.id), first = now, last = now, presses = 1 }
+		watch[step.key] = { count = step.count or ItemCount(step.entry.id), first = now, last = now, presses = 1,
+			id = step.entry.id }
 	end
+	if now - notReadyAt < 0.3 then NotReady() end
 	dirty = true
 end
 
@@ -1114,7 +1169,14 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 		dirty = true
 	elseif event == "UI_ERROR_MESSAGE" then
 		-- What the game answers a press with: "Item is not ready yet", "Can't do that while moving" ...
-		if GetTime() - lastPress < 2 then Log("the game says: " .. tostring(Plain(arg2))) end
+		if GetTime() - lastPress < 2 then
+			local text = Plain(arg2)
+			Log("the game says: " .. tostring(text))
+			if text ~= nil and (text == ERR_ITEM_COOLDOWN or text == "Item is not ready yet.") then
+				-- (in the middle of a press: PostClick, which knows what the press went to, lays it to that)
+				if pressing then notReadyAt = GetTime() else NotReady() end
+			end
+		end
 	elseif event == "REPLACE_ENCHANT" then
 		Log(string.format("the game asks: replace %s with %s?", tostring(Plain(arg1)), tostring(Plain(arg2))))
 	elseif InCombat() then
