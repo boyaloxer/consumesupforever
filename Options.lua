@@ -616,7 +616,7 @@ local function Build()
 	local picture = panel:CreateTexture(nil, "ARTWORK")        -- the addon's picture, under the page list
 	picture:SetSize(64, 64)
 	picture:SetPoint("BOTTOMLEFT", (MENU - 64) / 2, FOOT + 16)
-	picture:SetTexture(CP.ICON)
+	picture:SetTexture(CP.PICTURE)
 	version:SetText(GetMetadata and GetMetadata(ADDON, "Version") or "")
 
 	local close = CreateFrame("Button", nil, panel)

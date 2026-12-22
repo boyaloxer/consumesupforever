@@ -27,7 +27,8 @@ CP.BINDING = "CLICK " .. KEY_BUTTON .. ":LeftButton"
 BINDING_HEADER_CONSUMESUPFOREVER = "Consumes Up Forever"
 _G["BINDING_NAME_" .. CP.BINDING] = "Use the next consumable"
 
-CP.ICON = "Interface\\AddOns\\ConsumesUpForever\\Icon.tga"      -- the addon's own picture
+CP.ICON = "Interface\\AddOns\\ConsumesUpForever\\Icon.tga"      -- the addon's own picture, small (64): the buttons
+CP.PICTURE = "Interface\\AddOns\\ConsumesUpForever\\Picture.tga"   -- the same picture, larger (128): the options window
 local MINIMAP_NAME = "Consumes Up Forever"                         -- the minimap button's name in LibDBIcon
 
 local MAIN_HAND, OFF_HAND = 16, 17
@@ -1058,7 +1059,10 @@ local function BuildMinimapButton()
 		type = "launcher",
 		text = "Consumes Up Forever",
 		icon = CP.ICON,
-		iconCoords = { 0.1, 0.9, 0.1, 0.9 },       -- the middle of the picture: the glove fills it, and the round border cuts none of it off
+		-- The glove takes the middle 0.1 - 0.9 of the picture. LibDBIcon shows
+		-- a twentieth less on each side than it is given, so this shows 0.08 - 0.92:
+		-- the whole glove, as large as the button's picture can be.
+		iconCoords = { 0.033, 0.967, 0.033, 0.967 },
 		OnClick = function()
 			if ns.Options then ns.Options:Toggle() end
 		end,
