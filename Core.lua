@@ -915,8 +915,8 @@ end
 
 -- The button on screen is drawn like the game's own action buttons: their
 -- frame, their rounded corners, their pressed and mouse-over looks. The
--- measures are the game's for its 45 wide button, brought down to ours.
-local SIZE = 40                             -- the button on screen, across
+-- measures are the game's for its 45 wide button, which ours is too.
+local SIZE = 45                             -- the button on screen, across: an action button's size
 local ART = {
 	frame = "UI-HUD-ActionBar-IconFrame",
 	down = "UI-HUD-ActionBar-IconFrame-Down",
