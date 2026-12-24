@@ -53,8 +53,9 @@ local USED_WAIT_FOOD = 20    -- the same for food, which is eaten for ten second
 local ASIDE = 120            -- seconds a consumable that did not take is left alone
 local HOLD = 1.5             -- seconds a consumable is not pressed again after a press, for its buff to show
 local WEAPON_GAIN = 10       -- a weapon's enchant with this many more seconds to go than before a press was put on again
-local COOL = 1               -- seconds until one the game called not ready is pressed again ...
+local COOL = 1               -- seconds until one the game called not ready is pressed again, where the client gives no cooldown for it ...
 local COOL_LONG = 10         -- ... and from the fifth such answer in a row
+local SETTLE = 0.5           -- after a press nothing is on the button until the game has answered it (a cooldown began, or it said no), or for this long
 
 local db
 local playerClass
@@ -73,6 +74,9 @@ local lastPress = -100
 local lastStep               -- the key of the step the last press went to
 local castStep               -- the key of the weapon's step whose press may have begun a cast (see Renewed)
 local notReadyAt = -100      -- when the game said "Item is not ready yet" in the middle of a press
+local settleUntil = nil      -- a press went to a consumable and the game has not answered it yet: nothing is on the button till then
+local lastIdle = -100        -- when the log last said that a press found the button empty for a cooldown
+local coolEnds = nil         -- when the cooldown of the consumable that is shown, waiting, ends: the button is filled then
 local pressing = false       -- between a press's PreClick and its PostClick
 local lastUse = -100         -- when a consumable a press went to was last seen going off
 local lastBuffs = nil        -- the buffs on you at the last look, for the log
@@ -154,12 +158,25 @@ local function ItemSpell(id)
 	return type(spell) == "number" and spell or nil
 end
 
-local function OnCooldown(id)
+-- The cooldown the client gives for an item: the seconds it has to go, when it
+-- began and how long it is; nothing when it has none. The three seconds that
+-- flasks and elixirs share from one to the next are in it (seen 12/24: Elixir
+-- of Minor Force pressed 1.5 s after Elixir of the Mongoose, "Item is not ready
+-- yet", and the client gave a cooldown of 3 s begun as the Mongoose was drunk) -
+-- a tenth of a second or so after the press that began them, once the game
+-- has answered it (see SETTLE).
+local function CooldownOf(id)
 	local fn = (C_Item and C_Item.GetItemCooldown) or (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
 	local ok, start, duration = Call(fn, id)
 	start, duration = ok and Plain(start) or nil, ok and Plain(duration) or nil
-	if type(start) ~= "number" or type(duration) ~= "number" or duration <= 0 then return false end
-	return start + duration - GetTime() > 0.1
+	if type(start) ~= "number" or type(duration) ~= "number" or duration <= 0 then return nil end
+	local left = start + duration - GetTime()
+	if left <= 0 then return nil end
+	return left, start, duration
+end
+
+local function OnCooldown(id)
+	return CooldownOf(id) ~= nil
 end
 
 -- What each way of asking the client for an item's cooldown answers, for the log.
@@ -736,17 +753,32 @@ function CP:Refresh()
 	self.steps = steps
 	if InCombat() then
 		self.next, self.shown = nil, nil       -- the button was emptied when the fight began
+		self.cooling, self.settling, coolEnds, settleUntil = nil, nil, nil, nil
 	else
 		-- While you are casting or applying something the button is empty and shows
 		-- what comes after: a press then would be refused, or cut the cast short.
+		-- The same for a consumable on cooldown (flasks and elixirs share three
+		-- seconds from one to the next): it is shown with the time it has to go,
+		-- as on an action button, and a press does nothing until that is over -
+		-- mashing the key then uses it the moment it can be used, where a press
+		-- before that was refused. And for the moment after a press, until the
+		-- game has answered it: the cooldown that press began is not known yet.
 		self.shown = nextStep or waiting or (not others and sitDown) or (not meal and afterFood) or nil
-		self.next = not casting and self.shown or nil
+		local left, start, duration
+		if self.shown and self.shown == waiting then left, start, duration = CooldownOf(waiting.entry.id) end
+		self.cooling = left and { start = start, duration = duration } or nil
+		coolEnds = left and now + left or nil
+		if settleUntil and now >= settleUntil then settleUntil = nil end
+		self.settling = settleUntil ~= nil
+		self.next = not casting and not self.cooling and not self.settling and self.shown or nil
 		SetMacro(self.next and MacroFor(self.next) or "")
 	end
-	local showing = (self.shown and self.shown.label or "nothing") .. (casting and " (casting: the button is empty)" or "")
+	local showing = (self.shown and self.shown.label or "nothing") .. (casting and " (casting: the button is empty)"
+		or self.cooling and " (on cooldown: the button is empty)" or "")
 	if showing ~= lastNext then
 		lastNext = showing
-		Log("button: " .. showing)
+		Log("button: " .. showing .. ((not casting and self.cooling) and string.format(", %.1f s to go of %.1f",
+			self.cooling.start + self.cooling.duration - now, self.cooling.duration) or ""))
 	end
 	self:Paint()
 	if ns.Options then ns.Options:Refresh() end
@@ -841,11 +873,14 @@ local function AboutToPress()
 end
 
 -- The game answered the last press with "Item is not ready yet": the item is on a
--- cooldown the client did not tell of (elixirs and flasks share three seconds
--- from one to the next). That press is not one that failed - three of those
--- set a consumable aside for two minutes, as they did Elixir of Minor Force on
--- 12/21 - and the item is pressed again a second later (from the fifth such
--- answer since anything last went off: ten seconds later).
+-- cooldown the addon had not seen (elixirs and flasks share three seconds from
+-- one to the next, and the client gives them only once the game has answered
+-- the press that began them). That press is not one that failed - three of
+-- those set a consumable aside for two minutes, as they did Elixir of Minor
+-- Force on 12/21. Where the client now gives the item's cooldown, the button
+-- is filled again when that ends (Refresh); where it gives none, the item is
+-- pressed again a second later (from the fifth such answer since anything
+-- last went off: ten seconds later).
 local function NotReady()
 	local seen = lastStep and watch[lastStep]
 	local now = GetTime()
@@ -855,12 +890,18 @@ local function NotReady()
 	seen.presses = math.max(0, seen.presses - 1)
 	if (seen.notReadyAt or -100) < lastUse then seen.notReady = 0 end      -- a shared cooldown began again
 	seen.notReady, seen.notReadyAt = (seen.notReady or 0) + 1, now
-	local again = seen.notReady > 4 and COOL_LONG or COOL
+	-- Where the client gives the item's cooldown, that says when it can be used (see Refresh): nothing more
+	-- is waited for. Where it gives none, it is pressed again a second later.
+	local told = seen.id and CooldownOf(seen.id)
+	local again = told and 0 or (seen.notReady > 4 and COOL_LONG or COOL)
 	seen.cool = now + again
-	Log(string.format("not ready (%d in a row): pressed again in %d s. The client's cooldown for item %s: %s",
-		seen.notReady, again, tostring(seen.id), seen.id and CooldownRead(seen.id) or "?"))
+	Log(string.format("not ready (%d in a row): %s. The client's cooldown for item %s: %s", seen.notReady,
+		told and string.format("on the button again when its cooldown ends, in %.1f s", told)
+			or string.format("pressed again in %d s", again),
+		tostring(seen.id), seen.id and CooldownRead(seen.id) or "?"))
+	settleUntil = nil       -- the game has answered that press
 	dirty = true
-	if C_Timer and C_Timer.After then C_Timer.After(again + 0.05, function() dirty = true end) end
+	if again > 0 and C_Timer and C_Timer.After then C_Timer.After(again + 0.05, function() dirty = true end) end
 end
 
 -- Runs after every press of either button.
@@ -888,6 +929,16 @@ local function Pressed(self, mouseButton, down)
 			Log("press: nothing, a cast is going")      -- the button is empty until it ends
 			return
 		end
+		if not InCombat() and CP.shown and (CP.cooling or CP.settling) then
+			-- the button is empty until the cooldown is over, or the game has answered the press before
+			if now - lastIdle > 1 then
+				lastIdle = now
+				Log(string.format("press: nothing, %s %s", CP.shown.label, CP.cooling
+					and string.format("is on cooldown for another %.1f s", CP.cooling.start + CP.cooling.duration - now)
+					or "waits for the game's answer to the press before"))
+			end
+			return
+		end
 		Log("press: nothing to use")
 		Report()
 		return
@@ -905,6 +956,7 @@ local function Pressed(self, mouseButton, down)
 		watch[step.key] = { count = step.count or ItemCount(step.entry.id), first = now, last = now, presses = 1,
 			id = step.entry.id, leftWas = step.time }
 	end
+	settleUntil = now + SETTLE      -- what this press began (a cooldown others share) is not known yet
 	if now - notReadyAt < 0.3 then NotReady() end
 	dirty = true
 end
@@ -977,6 +1029,19 @@ function CP:Paint()
 	iconButton.Icon:SetTexCoord(crop, 1 - crop, crop, 1 - crop)
 	iconButton.Icon:SetDesaturated(desaturate)
 	iconButton.Count:SetText(count)
+	-- One that is on cooldown is shown with the time it has to go, as an action button shows it.
+	local swipe, cooling = iconButton.Swipe, not InCombat() and self.cooling or nil
+	if swipe then
+		if cooling then
+			if swipe.start ~= cooling.start or swipe.duration ~= cooling.duration then
+				swipe.start, swipe.duration = cooling.start, cooling.duration
+				pcall(swipe.SetCooldown, swipe, cooling.start, cooling.duration)
+			end
+		elseif swipe.start then
+			swipe.start, swipe.duration = nil, nil
+			pcall(swipe.SetCooldown, swipe, 0, 0)
+		end
+	end
 	if GameTooltip:IsOwned(iconButton) then self:ShowTooltip() end
 end
 
@@ -1051,6 +1116,15 @@ local function BuildButtons()
 		iconButton:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
 		iconButton.Count:ClearAllPoints()
 		iconButton.Count:SetPoint("BOTTOMRIGHT", -2, 2)
+	end
+	-- The time a consumable on cooldown has to go, drawn over its picture as on an action button.
+	local okSwipe, swipe = pcall(CreateFrame, "Cooldown", nil, iconButton, "CooldownFrameTemplate")
+	if okSwipe and swipe then
+		swipe:ClearAllPoints()
+		swipe:SetPoint("TOPLEFT", 3, -3)
+		swipe:SetPoint("BOTTOMRIGHT", -3, 3)
+		pcall(swipe.SetDrawEdge, swipe, false)
+		iconButton.Swipe = swipe
 	end
 	iconButton:SetScript("OnEnter", function() CP:ShowTooltip() end)
 	iconButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1277,12 +1351,18 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 			if text ~= nil and (text == ERR_ITEM_COOLDOWN or text == "Item is not ready yet.") then
 				-- (in the middle of a press: PostClick, which knows what the press went to, lays it to that)
 				if pressing then notReadyAt = GetTime() else NotReady() end
+			elseif not pressing and settleUntil then
+				settleUntil = nil       -- the game has answered the press, with something else
+				dirty = true
 			end
 		end
 	elseif event == "REPLACE_ENCHANT" then
 		Log(string.format("the game asks: replace %s with %s?", tostring(Plain(arg1)), tostring(Plain(arg2))))
 	elseif InCombat() then
 		return          -- nothing can be read or changed there; the once-a-second look keeps the window right
+	elseif event == "BAG_UPDATE_COOLDOWN" then
+		settleUntil = nil       -- the game's answer to a press: a cooldown has begun, and the client gives it now
+		dirty = true
 	elseif event == "UNIT_AURA" or event == "UNIT_INVENTORY_CHANGED" then
 		if arg1 == "player" then dirty = true end
 	elseif event:sub(1, 14) == "UNIT_SPELLCAST" then
@@ -1319,6 +1399,10 @@ frame:SetScript("OnUpdate", function(_, elapsed)
 		sinceTick = 0
 		dirty = true
 	end
+	-- The cooldown of the consumable that is shown has ended, or the wait for the game's answer
+	-- to a press: the button is filled in this frame, not at the next look a second on.
+	local now = GetTime()
+	if (coolEnds and now >= coolEnds) or (settleUntil and now >= settleUntil) then dirty = true end
 	if dirty and keyButton then CP:Refresh() end
 end)
 
